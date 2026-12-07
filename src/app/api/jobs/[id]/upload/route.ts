@@ -1,5 +1,6 @@
 import { after } from "next/server";
 import { getJob, getOrRehydrateJob, serializeClientJob } from "@/db/store";
+import { canAccessJob, resolveEffectiveCredentials } from "@/lib/auth";
 import type { JobFallbackSnapshot } from "@/lib/client-types";
 import { validateCloudDestination } from "@/lib/dest-validate";
 import { friendlyError, startUploadJob } from "@/lib/runner";
@@ -16,7 +17,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     return Response.json({ error: "Invalid request body." }, { status: 400 });
   }
 
-  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  const { apiKey, gdriveToken, auth } = await resolveEffectiveCredentials(req, body.apiKey);
   if (!apiKey) {
     return Response.json({ error: "Enter your E2B API key first." }, { status: 400 });
   }
@@ -25,9 +26,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     body.fallbackJob && typeof body.fallbackJob === "object"
       ? (body.fallbackJob as Partial<JobFallbackSnapshot>)
       : null;
-  const job = await getOrRehydrateJob(id, fallback);
+  const job = await getOrRehydrateJob(id, fallback, auth?.user.id ?? null);
   if (
     !job ||
+    !canAccessJob(job, auth) ||
     !job.sandboxId ||
     !job.resultPath ||
     !["ready", "delivered"].includes(job.status)
@@ -38,7 +40,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     );
   }
 
-  const validated = validateCloudDestination(body, { allowPut: true });
+  const rawDest = { ...body };
+  if (
+    rawDest.mode === "gdrive" &&
+    rawDest.authMode !== "service_account" &&
+    !(typeof rawDest.token === "string" && rawDest.token.trim()) &&
+    gdriveToken
+  ) {
+    rawDest.token = gdriveToken;
+  }
+  const validated = validateCloudDestination(rawDest, { allowPut: true });
   if (!validated.ok) {
     return Response.json({ error: validated.error }, { status: 400 });
   }

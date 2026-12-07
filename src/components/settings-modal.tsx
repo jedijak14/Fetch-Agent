@@ -8,11 +8,14 @@ import {
   Infinity as InfinityIcon,
   KeyRound,
   Loader2,
+  Lock,
   PlugZap,
   RefreshCw,
   ShieldCheck,
+  User,
   X,
 } from "lucide-react";
+import type { ClientUser } from "@/lib/client-types";
 
 export type AgentDefaults = {
   endlessMode: boolean;
@@ -41,6 +44,9 @@ export function SettingsModal({
   defaults,
   setDefaults,
   storageBackend,
+  user,
+  onOpenAuth,
+  onSaveAccountKey,
   onAttachSandbox,
 }: {
   open: boolean;
@@ -52,9 +58,14 @@ export function SettingsModal({
   defaults: AgentDefaults;
   setDefaults: (d: AgentDefaults) => void;
   storageBackend: "postgres" | "local" | null;
+  user?: ClientUser | null;
+  onOpenAuth?: (mode: "login" | "register") => void;
+  onSaveAccountKey?: (key: string | null) => Promise<void>;
   onAttachSandbox?: (sandboxId: string) => Promise<void>;
 }) {
   const [testing, setTesting] = useState(false);
+  const [savingKey, setSavingKey] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
   const [testOk, setTestOk] = useState(false);
   const [sandboxes, setSandboxes] = useState<LiveSandboxItem[]>([]);
@@ -63,8 +74,10 @@ export function SettingsModal({
 
   if (!open) return null;
 
+  const hasAnyKey = Boolean(apiKey.trim() || user?.hasE2bApiKey);
+
   async function testAndList() {
-    if (!apiKey.trim()) {
+    if (!hasAnyKey) {
       setTestError("Paste your E2B API key first.");
       return;
     }
@@ -75,7 +88,7 @@ export function SettingsModal({
       const res = await fetch("/api/sandboxes", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ apiKey: apiKey.trim() }),
+        body: JSON.stringify({ apiKey: apiKey.trim() || undefined }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -92,6 +105,37 @@ export function SettingsModal({
       setTestError("Network error talking to Fetch-Agent server.");
     } finally {
       setTesting(false);
+    }
+  }
+
+  async function handleSaveToAccount() {
+    if (!onSaveAccountKey || !apiKey.trim()) return;
+    setSavingKey(true);
+    setTestError(null);
+    setSavedNotice(null);
+    try {
+      await onSaveAccountKey(apiKey.trim());
+      setApiKey("");
+      setSavedNotice("E2B API key encrypted & saved to your account.");
+    } catch (e) {
+      setTestError(e instanceof Error ? e.message : "Could not save API key.");
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
+  async function handleRemoveSavedKey() {
+    if (!onSaveAccountKey) return;
+    setSavingKey(true);
+    setTestError(null);
+    setSavedNotice(null);
+    try {
+      await onSaveAccountKey(null);
+      setSavedNotice("Saved E2B API key removed from your account.");
+    } catch (e) {
+      setTestError(e instanceof Error ? e.message : "Could not remove saved key.");
+    } finally {
+      setSavingKey(false);
     }
   }
 
@@ -124,7 +168,9 @@ export function SettingsModal({
           <div>
             <h2 className="text-base font-semibold text-zinc-100">Sandbox &amp; Runtime Settings</h2>
             <p className="mt-0.5 text-xs text-zinc-400">
-              Bring your own E2B key. Credentials never touch disk or database storage.
+              {user
+                ? "Signed in — save your E2B key (AES-256-GCM encrypted) and defaults to your account."
+                : "Bring your own E2B key, or sign in to save your encrypted key & chat history."}
             </p>
           </div>
           <button
@@ -139,7 +185,7 @@ export function SettingsModal({
 
         <div className="mt-5 space-y-5">
           <div>
-            <div className="mb-1.5 flex items-center justify-between">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
               <label htmlFor="settings-e2b-key" className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
                 <KeyRound className="h-3.5 w-3.5 text-emerald-400" />
                 E2B API Key
@@ -153,6 +199,27 @@ export function SettingsModal({
                 Get key <ExternalLink className="h-3 w-3" />
               </a>
             </div>
+
+            {user?.hasE2bApiKey && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-3 py-2 text-[11px]">
+                <span className="inline-flex items-center gap-1.5 text-emerald-200">
+                  <Lock className="h-3 w-3 text-emerald-400" />
+                  Saved on account:{" "}
+                  <code className="font-mono text-emerald-300">{user.e2bApiKeyHint ?? "e2b_••••"}</code>
+                </span>
+                {onSaveAccountKey && (
+                  <button
+                    type="button"
+                    disabled={savingKey}
+                    onClick={() => void handleRemoveSavedKey()}
+                    className="text-[10px] text-rose-400 hover:text-rose-300 disabled:opacity-40"
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="flex gap-2">
               <input
                 id="settings-e2b-key"
@@ -161,30 +228,73 @@ export function SettingsModal({
                 onChange={(e) => {
                   setApiKey(e.target.value);
                   setTestOk(false);
+                  setSavedNotice(null);
                 }}
-                placeholder="e2b_…"
+                placeholder={
+                  user?.hasE2bApiKey
+                    ? "Leave blank to use saved key, or paste new e2b_…"
+                    : "e2b_…"
+                }
                 autoComplete="off"
                 className="flex-1 rounded-lg border border-white/10 bg-[#09090b] px-3 py-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500/60 focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
               />
               <button
                 type="button"
                 onClick={testAndList}
-                disabled={testing || !apiKey.trim()}
+                disabled={testing || !hasAnyKey}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] disabled:opacity-40"
               >
                 {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
                 Test &amp; Sync
               </button>
             </div>
-            <label className="mt-2 flex cursor-pointer items-center gap-2 text-xs text-zinc-400">
-              <input
-                type="checkbox"
-                checked={rememberKey}
-                onChange={(e) => setRememberKey(e.target.checked)}
-                className="h-3.5 w-3.5 rounded accent-emerald-500"
-              />
-              Keep in browser <code className="font-mono text-[11px] text-zinc-300">sessionStorage</code> for this tab only
-            </label>
+
+            {user && onSaveAccountKey ? (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={savingKey || !apiKey.trim()}
+                  onClick={() => void handleSaveToAccount()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-3 py-1.5 text-[11px] font-medium text-emerald-200 ring-1 ring-emerald-500/30 transition hover:bg-emerald-500/30 disabled:opacity-40"
+                >
+                  {savingKey ? <Loader2 className="h-3 w-3 animate-spin" /> : <Lock className="h-3 w-3" />}
+                  {user.hasE2bApiKey ? "Replace saved account key" : "Save key to account"}
+                </button>
+                <span className="text-[10px] text-zinc-500">AES-256-GCM encrypted</span>
+              </div>
+            ) : (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-400">
+                  <input
+                    type="checkbox"
+                    checked={rememberKey}
+                    onChange={(e) => setRememberKey(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-emerald-500"
+                  />
+                  Keep in <code className="font-mono text-[11px] text-zinc-300">sessionStorage</code> for this tab
+                </label>
+                {onOpenAuth && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenAuth("register");
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400 hover:text-emerald-300"
+                  >
+                    <User className="h-3 w-3" />
+                    Sign in to save key
+                  </button>
+                )}
+              </div>
+            )}
+
+            {savedNotice && (
+              <p className="mt-2 flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                {savedNotice}
+              </p>
+            )}
 
             {testError && (
               <p className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
@@ -236,7 +346,7 @@ export function SettingsModal({
               </div>
             )}
 
-            {onAttachSandbox && apiKey.trim() && (
+            {onAttachSandbox && hasAnyKey && (
               <div className="mt-2.5 flex gap-2">
                 <input
                   type="text"
@@ -328,12 +438,12 @@ export function SettingsModal({
           <div className="flex items-center justify-between border-t border-white/[0.07] pt-4 text-[11px] text-zinc-500">
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-              Session store:{" "}
+              Account store:{" "}
               <span className="font-mono text-zinc-300">
                 {storageBackend === "postgres"
                   ? "PostgreSQL (Drizzle)"
                   : storageBackend === "local"
-                    ? "Stateless + Browser Sync"
+                    ? "Local + Encrypted Vault"
                     : "Checking…"}
               </span>
             </span>

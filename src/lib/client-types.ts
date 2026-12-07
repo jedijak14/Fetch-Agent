@@ -215,6 +215,42 @@ export function toFallbackSnapshot(job: ClientJob): JobFallbackSnapshot {
   };
 }
 
+export type AccountDefaults = {
+  endlessMode: boolean;
+  windowMinutes: number;
+  concurrency: number;
+};
+
+export type ClientUser = {
+  id: string;
+  email: string;
+  displayName: string;
+  hasE2bApiKey: boolean;
+  e2bApiKeyHint: string | null;
+  hasGdriveToken: boolean;
+  defaults: AccountDefaults;
+  createdAt: string;
+};
+
+export type AuthStorageInfo = {
+  backend: "postgres" | "local";
+  serverlessEphemeral: boolean;
+};
+
+export type ChatSummary = {
+  id: string;
+  title: string;
+  preview: string | null;
+  activeJobId: string | null;
+  messageCount: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ChatThread = ChatSummary & {
+  messages: unknown[];
+};
+
 export const ACTIVE_STATUSES = ["queued", "running", "cycling", "uploading"];
 export const TERMINAL_STATUSES = ["cancelled", "closed"];
 

@@ -1,4 +1,5 @@
 import { getOrRehydrateJob } from "@/db/store";
+import { canAccessJob, resolveEffectiveCredentials } from "@/lib/auth";
 import { parseJsonSafe, type JobFallbackSnapshot, type JobProgress } from "@/lib/client-types";
 import { connectResilient, friendlyError } from "@/lib/runner";
 
@@ -15,8 +16,9 @@ function page(message: string, status: number) {
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
   const form = await req.formData().catch(() => null);
-  const apiKey =
+  const formKey =
     typeof form?.get("apiKey") === "string" ? (form.get("apiKey") as string).trim() : "";
+  const { apiKey, auth } = await resolveEffectiveCredentials(req, formKey);
   if (!apiKey) return page("Your E2B API key is required to connect to the sandbox.", 400);
 
   const rawFallback = form?.get("fallbackJob");
@@ -25,9 +27,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       ? parseJsonSafe<Partial<JobFallbackSnapshot>>(rawFallback)
       : null;
 
-  const job = await getOrRehydrateJob(id, fallback);
+  const job = await getOrRehydrateJob(id, fallback, auth?.user.id ?? null);
   if (
     !job ||
+    !canAccessJob(job, auth) ||
     !job.sandboxId ||
     !job.resultPath ||
     !["ready", "delivered"].includes(job.status)

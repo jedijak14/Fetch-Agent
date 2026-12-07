@@ -13,6 +13,7 @@ import {
   type DeliveryMode,
   type SourceType,
 } from "@/lib/client-types";
+import { getRequestAuth, resolveEffectiveCredentials } from "@/lib/auth";
 import { validateCloudDestination } from "@/lib/dest-validate";
 import { buildManifestEntries, isHttpUrl, isMagnetUrl } from "@/lib/rar-utils";
 import { friendlyError, startJob, type JobInput } from "@/lib/runner";
@@ -22,8 +23,9 @@ export const maxDuration = 300;
 
 const MAX_RAR_VOLUMES = 2000;
 
-export async function GET() {
-  const rows = await listJobs(30);
+export async function GET(req: Request) {
+  const auth = await getRequestAuth(req);
+  const rows = await listJobs(30, auth?.user.id ?? null);
   return Response.json({ jobs: rows.map(serializeHistoryItem) });
 }
 
@@ -35,9 +37,16 @@ export async function POST(req: Request) {
     return Response.json({ error: "Invalid request body." }, { status: 400 });
   }
 
-  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  const { apiKey, gdriveToken, auth } = await resolveEffectiveCredentials(
+    req,
+    body.apiKey,
+    body.gdriveToken,
+  );
   if (!apiKey) {
-    return Response.json({ error: "Enter your E2B API key first (Settings or inside the plan)." }, { status: 400 });
+    return Response.json(
+      { error: "Enter your E2B API key first (or save one to your account in Settings)." },
+      { status: 400 },
+    );
   }
 
   const type = body.type as SourceType;
@@ -97,7 +106,16 @@ export async function POST(req: Request) {
         { status: 400 },
       );
     }
-    const validated = validateCloudDestination(body.relayDest as Record<string, unknown>, {
+    const rawRelay = { ...(body.relayDest as Record<string, unknown>) };
+    if (
+      rawRelay.mode === "gdrive" &&
+      rawRelay.authMode !== "service_account" &&
+      !(typeof rawRelay.token === "string" && rawRelay.token.trim()) &&
+      gdriveToken
+    ) {
+      rawRelay.token = gdriveToken;
+    }
+    const validated = validateCloudDestination(rawRelay, {
       allowPut: false,
     });
     if (!validated.ok) {
@@ -123,7 +141,7 @@ export async function POST(req: Request) {
     client: body.client === "aria2" ? "aria2" : "qbittorrent",
     password: typeof body.password === "string" ? body.password : "",
     customHeaders: typeof body.customHeaders === "string" ? body.customHeaders : "",
-    gdriveToken: typeof body.gdriveToken === "string" ? body.gdriveToken : "",
+    gdriveToken,
     pageUrl: typeof body.pageUrl === "string" && isHttpUrl(body.pageUrl) ? body.pageUrl : "",
     label,
     endlessMode,
@@ -142,6 +160,7 @@ export async function POST(req: Request) {
   const initProgress = createEmptyProgress(type === "rar" ? initialEntries.length : 1);
 
   const job = await createJob({
+    userId: auth?.user.id ?? null,
     status: "queued",
     sourceType: type,
     sourceLabel: label,

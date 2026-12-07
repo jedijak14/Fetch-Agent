@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { desc, eq, sql } from "drizzle-orm";
+import { desc, eq, isNull, sql } from "drizzle-orm";
 import { ensurePgSchema, getDb, hasDatabaseUrl } from "./index";
 import { jobs, type Job, type NewJob } from "./schema";
 import {
@@ -17,6 +17,7 @@ const MAX_LOG_CHARS = 300_000;
 
 type SerializedLocalJob = {
   id: string;
+  userId?: string | null;
   status: string;
   sourceType: string;
   sourceLabel: string;
@@ -115,6 +116,7 @@ async function saveLocal(state: LocalStoreState): Promise<void> {
 function toJobRecord(s: SerializedLocalJob): Job {
   return {
     ...s,
+    userId: s.userId ?? null,
     expiresAt: s.expiresAt ? new Date(s.expiresAt) : null,
     cycleStartedAt: s.cycleStartedAt ? new Date(s.cycleStartedAt) : null,
     pausedAt: s.pausedAt ? new Date(s.pausedAt) : null,
@@ -190,15 +192,30 @@ export async function checkStorageHealth(): Promise<{ ok: boolean; backend: "pos
   return { ok: true, backend: "local" };
 }
 
-export async function listJobs(limit = 30): Promise<Job[]> {
+export async function listJobs(limit = 30, userId?: string | null): Promise<Job[]> {
   if (hasDatabaseUrl()) {
     await ensurePgSchema();
-    return getDb().select().from(jobs).orderBy(desc(jobs.createdAt)).limit(limit);
+    const db = getDb();
+    if (userId) {
+      return db
+        .select()
+        .from(jobs)
+        .where(eq(jobs.userId, userId))
+        .orderBy(desc(jobs.createdAt))
+        .limit(limit);
+    }
+    return db
+      .select()
+      .from(jobs)
+      .where(isNull(jobs.userId))
+      .orderBy(desc(jobs.createdAt))
+      .limit(limit);
   }
   return withLocalLock(async () => {
     const state = await loadLocal();
     return Object.values(state.jobs)
       .map(toJobRecord)
+      .filter((j) => (userId ? j.userId === userId : !j.userId))
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
       .slice(0, limit);
   });
@@ -233,6 +250,7 @@ function safeDate(raw: string | null | undefined): Date | null {
 export async function getOrRehydrateJob(
   id: string,
   fallback?: Partial<JobFallbackSnapshot> | null,
+  userId?: string | null,
 ): Promise<Job | null> {
   const existing = await getJob(id);
   if (existing) {
@@ -274,6 +292,7 @@ export async function getOrRehydrateJob(
 
   const created = await createJob({
     id,
+    userId: userId ?? null,
     status,
     sourceType,
     sourceLabel:
@@ -317,6 +336,7 @@ export async function createJob(values: NewJob): Promise<Job> {
     const id = values.id ?? randomUUID();
     const record: SerializedLocalJob = {
       id,
+      userId: values.userId ?? null,
       status: values.status ?? "queued",
       sourceType: values.sourceType,
       sourceLabel: values.sourceLabel,
@@ -369,6 +389,7 @@ export async function patchJobRecord(id: string, values: Partial<NewJob>): Promi
     const state = await loadLocal();
     const existing = state.jobs[id];
     if (!existing) return;
+    if (values.userId !== undefined) existing.userId = values.userId ?? null;
     if (values.status !== undefined) existing.status = values.status;
     if (values.sourceType !== undefined) existing.sourceType = values.sourceType;
     if (values.sourceLabel !== undefined) existing.sourceLabel = values.sourceLabel;
@@ -439,5 +460,24 @@ export async function deleteJobRecord(id: string): Promise<boolean> {
     delete state.jobs[id];
     await saveLocal(state);
     return true;
+  });
+}
+
+export async function deleteJobsByUser(userId: string): Promise<void> {
+  if (hasDatabaseUrl()) {
+    await ensurePgSchema();
+    await getDb().delete(jobs).where(eq(jobs.userId, userId));
+    return;
+  }
+  await withLocalLock(async () => {
+    const state = await loadLocal();
+    let changed = false;
+    for (const [jid, j] of Object.entries(state.jobs)) {
+      if (j.userId === userId) {
+        delete state.jobs[jid];
+        changed = true;
+      }
+    }
+    if (changed) await saveLocal(state);
   });
 }

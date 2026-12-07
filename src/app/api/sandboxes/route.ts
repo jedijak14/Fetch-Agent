@@ -4,6 +4,7 @@ import {
   patchJobRecord,
   serializeClientJob,
 } from "@/db/store";
+import { canAccessJob, resolveEffectiveCredentials } from "@/lib/auth";
 import {
   friendlyError,
   inspectAndAttachSandbox,
@@ -15,18 +16,18 @@ export const maxDuration = 60;
 
 /**
  * POST /api/sandboxes
- *  - { apiKey }                    -> tests key & lists running/paused Fetch-Agent sandboxes
- *  - { apiKey, attachSandboxId }   -> connects to an existing E2B sandbox, reads its state & logs,
- *                                     upserts a local job record, and returns { job }
+ *  - { apiKey? }                   -> tests key (or account's saved key) & lists running/paused sandboxes
+ *  - { apiKey?, attachSandboxId }  -> connects to an existing E2B sandbox, reads its state & logs,
+ *                                     upserts a job record scoped to the user, and returns { job }
  */
 export async function POST(req: Request) {
   const body = (await req.json().catch(() => ({}))) as {
     apiKey?: string;
     attachSandboxId?: string;
   };
-  const apiKey = (body.apiKey ?? "").trim();
+  const { apiKey, auth } = await resolveEffectiveCredentials(req, body.apiKey);
   if (!apiKey) {
-    return Response.json({ error: "Enter your E2B API key first." }, { status: 400 });
+    return Response.json({ error: "Enter your E2B API key first (or save one to your account)." }, { status: 400 });
   }
 
   const attachId = (body.attachSandboxId ?? "").trim();
@@ -37,8 +38,9 @@ export async function POST(req: Request) {
     try {
       const snap = await inspectAndAttachSandbox(attachId, apiKey);
       const existing = await getJob(snap.id);
-      if (existing) {
+      if (existing && canAccessJob(existing, auth)) {
         await patchJobRecord(snap.id, {
+          userId: existing.userId ?? auth?.user.id ?? null,
           sandboxId: snap.sandboxId,
           status: snap.status,
           sourceType: snap.sourceType,
@@ -52,8 +54,10 @@ export async function POST(req: Request) {
           error: null,
         });
       } else {
+        const recordId = existing ? crypto.randomUUID() : snap.id;
         await createJob({
-          id: snap.id,
+          id: recordId,
+          userId: auth?.user.id ?? null,
           sandboxId: snap.sandboxId,
           status: snap.status,
           sourceType: snap.sourceType,
@@ -72,6 +76,7 @@ export async function POST(req: Request) {
           progressJson: snap.progress ? JSON.stringify(snap.progress) : null,
           logs: snap.logs,
         });
+        snap.id = recordId;
       }
       const row = await getJob(snap.id);
       if (!row) return Response.json({ error: "Failed to store attached sandbox." }, { status: 500 });

@@ -210,6 +210,7 @@ function computeSteps(job: ClientJob): StepDef[] {
 export function ExecutionCard({
   job,
   apiKey,
+  hasSavedApiKey = false,
   onOpenSettings,
   onOpenInspector,
   onPause,
@@ -224,6 +225,7 @@ export function ExecutionCard({
 }: {
   job: ClientJob;
   apiKey: string;
+  hasSavedApiKey?: boolean;
   onOpenSettings: () => void;
   onOpenInspector: (tab: "terminal" | "telemetry" | "volumes") => void;
   onPause: () => void;
@@ -291,8 +293,10 @@ export function ExecutionCard({
     job.manifest?.deliveryMode === "relay" || job.manifest?.hasPassword,
   );
 
+  const hasKey = Boolean(apiKey.trim() || hasSavedApiKey);
+
   function triggerResume(kind: "resume" | "handoff") {
-    if (!apiKey.trim()) {
+    if (!hasKey) {
       onOpenSettings();
       return;
     }
@@ -421,7 +425,7 @@ export function ExecutionCard({
         </ol>
 
         {/* Serverless heartbeat notice if browser is keeping a job synced */}
-        {active && job.serverTracked === false && !apiKey.trim() && (
+        {active && job.serverTracked === false && !hasKey && (
           <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-[11px] text-amber-200">
             Server restarted or running in serverless mode.{" "}
             <button type="button" onClick={onOpenSettings} className="font-medium underline">
@@ -556,7 +560,7 @@ export function ExecutionCard({
                   <button
                     type="submit"
                     onClick={(e) => {
-                      if (!apiKey.trim()) {
+                      if (!hasKey) {
                         e.preventDefault();
                         onOpenSettings();
                       }
@@ -601,7 +605,7 @@ export function ExecutionCard({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => {
-                    if (!apiKey.trim()) {
+                    if (!hasKey) {
                       onOpenSettings();
                       return;
                     }
@@ -624,7 +628,7 @@ export function ExecutionCard({
               type="button"
               disabled={busyAction !== null}
               onClick={() => {
-                if (!apiKey.trim()) onOpenSettings();
+                if (!hasKey) onOpenSettings();
                 else onPause();
               }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"

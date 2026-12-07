@@ -11,6 +11,7 @@ import {
 } from "react";
 import {
   ArrowUp,
+  Check,
   CloudUpload,
   FileText,
   FolderArchive,
@@ -19,11 +20,16 @@ import {
   KeyRound,
   Layers,
   Loader2,
+  Lock,
+  LogIn,
   Menu,
+  MessageSquare,
   PanelRight,
   PanelRightClose,
+  Pencil,
   Plus,
   RefreshCw,
+  Search,
   Settings2,
   Sparkles,
   Trash2,
@@ -34,7 +40,11 @@ import {
   ACTIVE_STATUSES,
   formatBytes,
   toFallbackSnapshot,
+  type AuthStorageInfo,
+  type ChatSummary,
+  type ChatThread,
   type ClientJob,
+  type ClientUser,
   type CloudDestination,
   type DeliveryMode,
   type HistoryItem,
@@ -43,6 +53,7 @@ import { parseGoogleDriveUrl } from "@/lib/gdrive";
 import { groupArchiveSets, parseBulkLinks } from "@/lib/rar-utils";
 import type { FoundLink, ScanResult } from "@/lib/scan";
 import { ArchiveSetsCard, type ActiveSelection } from "./archive-sets-card";
+import { AuthModal, getUserInitials } from "./auth-modal";
 import { readSavedGDriveToken, type CloudFormMode } from "./cloud-dest-fields";
 import { ExecutionCard } from "./execution-card";
 import { PlanCard, type LaunchPayload } from "./plan-card";
@@ -50,13 +61,33 @@ import { SandboxInspector, type InspectorTab } from "./sandbox-inspector";
 import { SettingsModal, type AgentDefaults } from "./settings-modal";
 
 const LOCAL_JOBS_KEY = "fetch_agent_jobs_v1";
+const LOCAL_CHATS_PREFIX = "fetch_agent_chats_v1:";
 const MAX_CACHED_JOBS = 30;
+const MAX_CACHED_CHATS = 50;
 const MAX_CACHED_LOG_CHARS = 40_000;
 
-function readCachedJobs(): Record<string, ClientJob> {
+function randomChatId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
+function jobsStorageKey(userId: string | null): string {
+  return userId ? `${LOCAL_JOBS_KEY}:${userId}` : LOCAL_JOBS_KEY;
+}
+
+function chatsStorageKey(userId: string | null): string {
+  return `${LOCAL_CHATS_PREFIX}${userId ?? "guest"}`;
+}
+
+function readCachedJobs(userId: string | null = null): Record<string, ClientJob> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = localStorage.getItem(LOCAL_JOBS_KEY);
+    const raw = localStorage.getItem(jobsStorageKey(userId));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, ClientJob>;
     return parsed && typeof parsed === "object" ? parsed : {};
@@ -65,10 +96,10 @@ function readCachedJobs(): Record<string, ClientJob> {
   }
 }
 
-function saveCachedJob(job: ClientJob) {
+function saveCachedJob(job: ClientJob, userId: string | null = null) {
   if (typeof window === "undefined") return;
   try {
-    const map = readCachedJobs();
+    const map = readCachedJobs(userId);
     map[job.id] = {
       ...job,
       logs: job.logs.length > MAX_CACHED_LOG_CHARS ? job.logs.slice(-MAX_CACHED_LOG_CHARS) : job.logs,
@@ -80,23 +111,125 @@ function saveCachedJob(job: ClientJob) {
         .slice(0, keys.length - MAX_CACHED_JOBS)
         .forEach((k) => delete map[k]);
     }
-    localStorage.setItem(LOCAL_JOBS_KEY, JSON.stringify(map));
+    localStorage.setItem(jobsStorageKey(userId), JSON.stringify(map));
   } catch {
     /* ignore storage quota */
   }
 }
 
-function removeCachedJob(id: string) {
+function removeCachedJob(id: string, userId: string | null = null) {
   if (typeof window === "undefined") return;
   try {
-    const map = readCachedJobs();
+    const map = readCachedJobs(userId);
     if (map[id]) {
       delete map[id];
-      localStorage.setItem(LOCAL_JOBS_KEY, JSON.stringify(map));
+      localStorage.setItem(jobsStorageKey(userId), JSON.stringify(map));
     }
   } catch {
     /* ignore */
   }
+}
+
+function readCachedChats(userId: string | null): Record<string, ChatThread> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(chatsStorageKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, ChatThread>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function trimMessagesForLocal(msgs: unknown[]): unknown[] {
+  return msgs
+    .filter((m) => m && typeof m === "object" && (m as { kind?: string }).kind !== "scanning")
+    .slice(-80)
+    .map((m) => {
+      const rec = { ...(m as Record<string, unknown>) };
+      if (rec.role === "user" && typeof rec.text === "string" && rec.text.length > 15_000) {
+        rec.text = rec.text.slice(0, 15_000) + "\n… [truncated in local cache]";
+      }
+      if (rec.kind === "links" && Array.isArray(rec.links) && rec.links.length > 200) {
+        rec.links = rec.links.slice(0, 200);
+      }
+      return rec;
+    });
+}
+
+function saveCachedChat(thread: ChatThread, userId: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readCachedChats(userId);
+    map[thread.id] = {
+      ...thread,
+      messages: trimMessagesForLocal(thread.messages),
+    };
+    const keys = Object.keys(map);
+    if (keys.length > MAX_CACHED_CHATS) {
+      keys
+        .sort((a, b) => (map[a].updatedAt ?? "").localeCompare(map[b].updatedAt ?? ""))
+        .slice(0, keys.length - MAX_CACHED_CHATS)
+        .forEach((k) => delete map[k]);
+    }
+    localStorage.setItem(chatsStorageKey(userId), JSON.stringify(map));
+  } catch {
+    /* ignore storage quota */
+  }
+}
+
+function removeCachedChat(chatId: string, userId: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readCachedChats(userId);
+    if (map[chatId]) {
+      delete map[chatId];
+      localStorage.setItem(chatsStorageKey(userId), JSON.stringify(map));
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function chatThreadToSummary(t: ChatThread): ChatSummary {
+  return {
+    id: t.id,
+    title: t.title,
+    preview: t.preview,
+    activeJobId: t.activeJobId,
+    messageCount: t.messageCount,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+  };
+}
+
+function mergeChatsWithCache(serverItems: ChatSummary[], userId: string | null): ChatSummary[] {
+  const byId = new Map<string, ChatSummary>();
+  for (const t of Object.values(readCachedChats(userId))) {
+    byId.set(t.id, chatThreadToSummary(t));
+  }
+  for (const s of serverItems) {
+    const prev = byId.get(s.id);
+    if (!prev || (s.updatedAt ?? "") >= (prev.updatedAt ?? "")) {
+      byId.set(s.id, s);
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))
+    .slice(0, 80);
+}
+
+function formatRelativeShort(iso: string): string {
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < 60_000) return "now";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return `${days}d`;
+  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 function clientJobToHistoryItem(j: ClientJob): HistoryItem {
@@ -119,9 +252,9 @@ function clientJobToHistoryItem(j: ClientJob): HistoryItem {
   };
 }
 
-function mergeHistoryWithCache(serverItems: HistoryItem[]): HistoryItem[] {
+function mergeHistoryWithCache(serverItems: HistoryItem[], userId: string | null = null): HistoryItem[] {
   const byId = new Map<string, HistoryItem>();
-  const cached = readCachedJobs();
+  const cached = readCachedJobs(userId);
   for (const job of Object.values(cached)) {
     byId.set(job.id, clientJobToHistoryItem(job));
   }
@@ -134,6 +267,53 @@ function mergeHistoryWithCache(serverItems: HistoryItem[]): HistoryItem[] {
   return [...byId.values()]
     .sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""))
     .slice(0, 30);
+}
+
+function deriveChatTitle(
+  msgs: ChatMessage[],
+  job: ClientJob | null,
+  sel: ActiveSelection | null,
+): string {
+  if (job?.resultName) return job.resultName.slice(0, 80);
+  if (job?.sourceLabel) return job.sourceLabel.slice(0, 80);
+  if (sel?.label) return sel.label.slice(0, 80);
+  const firstUser = msgs.find((m) => m.role === "user");
+  if (firstUser && firstUser.role === "user") {
+    const raw = (firstUser.collapsedSummary || firstUser.text || "").trim().replace(/\s+/g, " ");
+    if (raw) {
+      try {
+        const u = new URL(raw);
+        if (u.hostname.includes("drive.google.com")) {
+          return u.pathname.includes("/folders/") ? "Google Drive folder" : "Google Drive file";
+        }
+        return `${u.hostname}${u.pathname === "/" ? "" : u.pathname}`.slice(0, 64);
+      } catch {
+        return raw.slice(0, 64);
+      }
+    }
+  }
+  const firstLink = msgs.find((m) => m.role === "assistant" && m.kind === "links");
+  if (firstLink && firstLink.role === "assistant" && firstLink.kind === "links" && firstLink.title) {
+    return firstLink.title.slice(0, 80);
+  }
+  return "New fetch task";
+}
+
+function deriveChatPreview(msgs: ChatMessage[]): string | null {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.role === "user") {
+      const t = (m.collapsedSummary || m.text || "").trim().replace(/\s+/g, " ");
+      if (t) return t.slice(0, 100);
+    } else if (m.kind === "text" && m.body.trim()) {
+      return m.body.replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim().slice(0, 100);
+    } else if (m.kind === "links" && m.title) {
+      return m.title.slice(0, 100);
+    } else if (m.kind === "execution") {
+      return "Sandbox run";
+    }
+  }
+  return null;
 }
 
 type ChatMessage =
@@ -227,12 +407,30 @@ function BrandMark() {
 export function AgentWorkspace() {
   // Navigation & layout
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarTab, setSidebarTab] = useState<"chats" | "runs">("chats");
+  const [chatSearch, setChatSearch] = useState("");
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("terminal");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<"login" | "register">("login");
   const [storageBackend, setStorageBackend] = useState<"postgres" | "local" | null>(null);
+  const [storageInfo, setStorageInfo] = useState<AuthStorageInfo | null>(null);
 
-  // Credentials & defaults (in-memory + optional sessionStorage)
+  // Account state
+  const [user, setUser] = useState<ClientUser | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+
+  // Saved chats state
+  const [savedChats, setSavedChats] = useState<ChatSummary[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [activeChatRenamed, setActiveChatRenamed] = useState(false);
+  const [activeChatTitleOverride, setActiveChatTitleOverride] = useState<string | null>(null);
+  const [editingChatId, setEditingChatId] = useState<string | null>(null);
+  const [editingChatTitle, setEditingChatTitle] = useState("");
+  const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
+
+  // Credentials & defaults (session-only OR encrypted on account)
   const [apiKey, setApiKey] = useState("");
   const [rememberKey, setRememberKey] = useState(true);
   const [defaults, setDefaults] = useState<AgentDefaults>({
@@ -268,17 +466,31 @@ export function AgentWorkspace() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const activeJobRef = useRef<ClientJob | null>(null);
   const apiKeyRef = useRef<string>("");
+  const userRef = useRef<ClientUser | null>(null);
+  const activeChatIdRef = useRef<string | null>(null);
+  const skipNextChatSaveRef = useRef(false);
   const pollInFlightRef = useRef(false);
   const tickCounterRef = useRef(0);
 
+  const hasSavedApiKey = Boolean(user?.hasE2bApiKey);
+  const hasAnyApiKey = Boolean(apiKey.trim() || hasSavedApiKey);
+
   useEffect(() => {
     activeJobRef.current = activeJob;
-    if (activeJob) saveCachedJob(activeJob);
+    if (activeJob) saveCachedJob(activeJob, userRef.current?.id ?? null);
   }, [activeJob]);
 
   useEffect(() => {
     apiKeyRef.current = apiKey;
   }, [apiKey]);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  useEffect(() => {
+    activeChatIdRef.current = activeChatId;
+  }, [activeChatId]);
 
   // Load saved session key & defaults after hydration
   useEffect(() => {
@@ -319,45 +531,214 @@ export function AgentWorkspace() {
     }
   }, [defaults]);
 
-  // Check health / storage backend
-  useEffect(() => {
-    fetch("/api/health", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d: { backend?: "postgres" | "local" }) => {
-        if (d.backend) setStorageBackend(d.backend);
+  const handleDefaultsChange = useCallback((next: AgentDefaults) => {
+    setDefaults(next);
+    if (userRef.current) {
+      void fetch("/api/account", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ defaults: next }),
       })
-      .catch(() => undefined);
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { user?: ClientUser; storage?: AuthStorageInfo } | null) => {
+          if (d?.user) setUser(d.user);
+          if (d?.storage) setStorageInfo(d.storage);
+        })
+        .catch(() => undefined);
+    }
   }, []);
 
-  // Load run history (merged with non-secret browser cache so runs survive Vercel cold starts!)
-  const loadHistory = useCallback(async () => {
+  const handleSaveAccountKey = useCallback(async (nextKey: string | null) => {
+    const res = await fetch("/api/account", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ e2bApiKey: nextKey }),
+    });
+    const data = (await res.json()) as {
+      user?: ClientUser;
+      storage?: AuthStorageInfo;
+      error?: string;
+    };
+    if (!res.ok || !data.user) {
+      throw new Error(data.error ?? "Could not update saved API key.");
+    }
+    setUser(data.user);
+    if (data.storage) setStorageInfo(data.storage);
+    if (nextKey) {
+      try {
+        sessionStorage.removeItem("e2b_key");
+      } catch {
+        /* ignore */
+      }
+    }
+  }, []);
+
+  // Check current signed-in session + storage backend & load scoped history/chats
+  const loadChatsForUser = useCallback(async (uidValue: string | null, syncLocalUp = false) => {
+    const localMap = readCachedChats(uidValue);
+    if (!uidValue) {
+      setSavedChats(mergeChatsWithCache([], null));
+      return;
+    }
+    try {
+      const localList = Object.values(localMap);
+      if (syncLocalUp && localList.length > 0) {
+        const syncRes = await fetch("/api/chats", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sync: localList.slice(0, 25).map((c) => ({
+              id: c.id,
+              title: c.title,
+              messages: c.messages,
+              activeJobId: c.activeJobId,
+            })),
+          }),
+          cache: "no-store",
+        });
+        if (syncRes.ok) {
+          const data = (await syncRes.json()) as { chats?: ChatSummary[] };
+          setSavedChats(mergeChatsWithCache(data.chats ?? [], uidValue));
+          return;
+        }
+      }
+      const res = await fetch("/api/chats", { cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as { chats?: ChatSummary[] };
+        setSavedChats(mergeChatsWithCache(data.chats ?? [], uidValue));
+        return;
+      }
+    } catch {
+      /* fall back to local cache */
+    }
+    setSavedChats(mergeChatsWithCache([], uidValue));
+  }, []);
+
+  // Load run history (merged with non-secret browser cache scoped to account)
+  const loadHistory = useCallback(async (overrideUid?: string | null) => {
+    const uidValue = overrideUid !== undefined ? overrideUid : (userRef.current?.id ?? null);
     try {
       const res = await fetch("/api/jobs", { cache: "no-store" });
       if (res.ok) {
         const data = (await res.json()) as { jobs: HistoryItem[] };
-        setHistory(mergeHistoryWithCache(data.jobs ?? []));
+        setHistory(mergeHistoryWithCache(data.jobs ?? [], uidValue));
         return;
       }
     } catch {
       /* ignore */
     }
-    setHistory(mergeHistoryWithCache([]));
+    setHistory(mergeHistoryWithCache([], uidValue));
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/jobs", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { jobs?: HistoryItem[] } | null) => {
-        if (!cancelled) setHistory(mergeHistoryWithCache(data?.jobs ?? []));
+    fetch("/api/auth/me", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(async (data: { user?: ClientUser | null; storage?: AuthStorageInfo } | null) => {
+        if (cancelled) return;
+        const authed = data?.user ?? null;
+        setUser(authed);
+        userRef.current = authed;
+        if (data?.storage) {
+          setStorageInfo(data.storage);
+          setStorageBackend(data.storage.backend);
+        }
+        if (authed?.defaults) {
+          setDefaults(authed.defaults);
+        }
+        setAuthChecked(true);
+        await Promise.all([
+          loadChatsForUser(authed?.id ?? null, false),
+          loadHistory(authed?.id ?? null),
+        ]);
       })
-      .catch(() => {
-        if (!cancelled) setHistory(mergeHistoryWithCache([]));
+      .catch(async () => {
+        if (cancelled) return;
+        setAuthChecked(true);
+        setSavedChats(mergeChatsWithCache([], null));
+        await loadHistory(null);
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [loadChatsForUser, loadHistory]);
+
+  // Auto-save active chat thread (debounced) to browser cache AND account database
+  useEffect(() => {
+    if (!authChecked) return;
+    if (skipNextChatSaveRef.current) {
+      skipNextChatSaveRef.current = false;
+      return;
+    }
+    const persistable = messages.filter((m) => !(m.role === "assistant" && m.kind === "scanning"));
+    if (persistable.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      const uidValue = userRef.current?.id ?? null;
+      let cid = activeChatIdRef.current;
+      if (!cid) {
+        cid = randomChatId();
+        activeChatIdRef.current = cid;
+        setActiveChatId(cid);
+      }
+      const existingCached = readCachedChats(uidValue)[cid];
+      const computedTitle =
+        activeChatRenamed && activeChatTitleOverride
+          ? activeChatTitleOverride
+          : deriveChatTitle(persistable, activeJobRef.current, selection);
+      const preview = deriveChatPreview(persistable);
+      const now = nowIso();
+      const thread: ChatThread = {
+        id: cid,
+        title: computedTitle,
+        preview,
+        activeJobId: activeJobId ?? null,
+        messageCount: persistable.length,
+        messages: persistable,
+        createdAt: existingCached?.createdAt ?? now,
+        updatedAt: now,
+      };
+      saveCachedChat(thread, uidValue);
+      setSavedChats((prev) => {
+        const rest = prev.filter((c) => c.id !== cid);
+        return [chatThreadToSummary(thread), ...rest].slice(0, 80);
+      });
+
+      if (uidValue) {
+        void fetch("/api/chats", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: cid,
+            title: computedTitle,
+            messages: persistable,
+            activeJobId: activeJobId ?? null,
+            preserveExistingTitle: activeChatRenamed,
+          }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d: { chat?: ChatSummary } | null) => {
+            if (!d?.chat) return;
+            setSavedChats((prev) => {
+              const rest = prev.filter((c) => c.id !== d.chat!.id);
+              return [d.chat!, ...rest].slice(0, 80);
+            });
+          })
+          .catch(() => undefined);
+      }
+    }, 650);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    authChecked,
+    messages,
+    activeJobId,
+    activeJob?.sourceLabel,
+    activeJob?.resultName,
+    selection,
+    activeChatRenamed,
+    activeChatTitleOverride,
+  ]);
 
   // Single-flight sandbox poller using refs (prevents infinite re-poll loops!).
   // Automatically falls back to POST /api/jobs/[id]/tick with non-secret fallbackJob when
@@ -366,11 +747,13 @@ export function AgentWorkspace() {
     if (!activeJobId || pollInFlightRef.current) return;
     pollInFlightRef.current = true;
     try {
+      const uidValue = userRef.current?.id ?? null;
       const cur = activeJobRef.current?.id === activeJobId
         ? activeJobRef.current
-        : readCachedJobs()[activeJobId] ?? null;
+        : readCachedJobs(uidValue)[activeJobId] ?? null;
       const key = apiKeyRef.current.trim();
-      const canTick = Boolean(key && cur?.sandboxId && ACTIVE_STATUSES.includes(cur.status));
+      const hasKey = Boolean(key || userRef.current?.hasE2bApiKey);
+      const canTick = Boolean(hasKey && cur?.sandboxId && ACTIVE_STATUSES.includes(cur.status));
       const useTickDirectly =
         forceDirectTick ||
         (canTick && cur?.serverTracked === false && tickCounterRef.current % 2 === 0);
@@ -381,7 +764,7 @@ export function AgentWorkspace() {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            apiKey: key,
+            apiKey: key || undefined,
             fallbackJob: cur ? toFallbackSnapshot(cur) : null,
           }),
           cache: "no-store",
@@ -398,7 +781,7 @@ export function AgentWorkspace() {
         const data = (await res.json()) as { job: ClientJob; tickWarning?: string };
         setTickWarning(data.tickWarning ?? null);
         setActiveJob(data.job);
-        saveCachedJob(data.job);
+        saveCachedJob(data.job, uidValue);
       };
 
       if (useTickDirectly && canTick) {
@@ -427,7 +810,7 @@ export function AgentWorkspace() {
           data.job.serverTracked === false &&
           ACTIVE_STATUSES.includes(data.job.status) &&
           data.job.sandboxId &&
-          key &&
+          hasKey &&
           forceDirectTick
         ) {
           await callTick();
@@ -438,11 +821,11 @@ export function AgentWorkspace() {
       // 404 on GET happens on stateless serverless deployments (Vercel without Postgres)
       // when routed to a fresh container — seamlessly rehydrate & tick straight against E2B!
       if (res.status === 404 && cur) {
-        if (cur.sandboxId && key) {
+        if (cur.sandboxId && hasKey) {
           await callTick();
         } else {
           setActiveJob((prev) => prev ?? cur);
-          if (ACTIVE_STATUSES.includes(cur.status) && !key) {
+          if (ACTIVE_STATUSES.includes(cur.status) && !hasKey) {
             setTickWarning("Add your E2B API key in Settings to sync live sandbox status.");
           }
         }
@@ -478,21 +861,27 @@ export function AgentWorkspace() {
   useEffect(() => {
     if (!activeStatus || ACTIVE_STATUSES.includes(activeStatus)) return;
     let cancelled = false;
+    const uidValue = userRef.current?.id ?? null;
     fetch("/api/jobs", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { jobs?: HistoryItem[] } | null) => {
-        if (!cancelled) setHistory(mergeHistoryWithCache(data?.jobs ?? []));
+        if (!cancelled) setHistory(mergeHistoryWithCache(data?.jobs ?? [], uidValue));
       })
       .catch(() => {
-        if (!cancelled) setHistory(mergeHistoryWithCache([]));
+        if (!cancelled) setHistory(mergeHistoryWithCache([], uidValue));
       });
     return () => {
       cancelled = true;
     };
   }, [activeStatus]);
 
-  // Keyboard shortcut Cmd/Ctrl+K -> new task
+  // Keyboard shortcut Cmd/Ctrl+K -> new task / new chat
   const startNewTask = useCallback(() => {
+    skipNextChatSaveRef.current = true;
+    activeChatIdRef.current = null;
+    setActiveChatId(null);
+    setActiveChatRenamed(false);
+    setActiveChatTitleOverride(null);
     setMessages([]);
     setSelection(null);
     setActiveJobId(null);
@@ -505,6 +894,205 @@ export function AgentWorkspace() {
     setSidebarOpen(false);
     setTimeout(() => textareaRef.current?.focus(), 60);
   }, []);
+
+  // Account auth lifecycle callbacks
+  const handleAuthenticated = useCallback(
+    (authedUser: ClientUser, info: AuthStorageInfo) => {
+      setUser(authedUser);
+      userRef.current = authedUser;
+      setStorageInfo(info);
+      setStorageBackend(info.backend);
+      if (authedUser.defaults) setDefaults(authedUser.defaults);
+      if (authedUser.hasE2bApiKey) {
+        setApiKey("");
+        try {
+          sessionStorage.removeItem("e2b_key");
+        } catch {
+          /* ignore */
+        }
+      }
+
+      // Preserve the active open conversation inside the newly signed-in account!
+      const currentPersistable = messages.filter(
+        (m) => !(m.role === "assistant" && m.kind === "scanning"),
+      );
+      if (currentPersistable.length > 0) {
+        const cid = activeChatIdRef.current ?? randomChatId();
+        activeChatIdRef.current = cid;
+        setActiveChatId(cid);
+        const now = nowIso();
+        const thread: ChatThread = {
+          id: cid,
+          title: deriveChatTitle(currentPersistable, activeJobRef.current, selection),
+          preview: deriveChatPreview(currentPersistable),
+          activeJobId: activeJobId ?? null,
+          messageCount: currentPersistable.length,
+          messages: currentPersistable,
+          createdAt: now,
+          updatedAt: now,
+        };
+        saveCachedChat(thread, authedUser.id);
+      }
+
+      void loadChatsForUser(authedUser.id, true);
+      void loadHistory(authedUser.id);
+    },
+    [activeJobId, loadChatsForUser, loadHistory, messages, selection],
+  );
+
+  const handleSignedOut = useCallback(() => {
+    setUser(null);
+    userRef.current = null;
+    setApiKey("");
+    try {
+      sessionStorage.removeItem("e2b_key");
+    } catch {
+      /* ignore */
+    }
+    startNewTask();
+    void loadChatsForUser(null, false);
+    void loadHistory(null);
+  }, [loadChatsForUser, loadHistory, startNewTask]);
+
+  // Open a previously saved chat thread (restores messages + reconnects any linked sandbox job!)
+  const openSavedChat = useCallback(async (summary: ChatSummary) => {
+    setSidebarOpen(false);
+    setSelection(null);
+    setPlanError(null);
+    setActionError(null);
+    setTickWarning(null);
+    setEditingChatId(null);
+
+    const uidValue = userRef.current?.id ?? null;
+    const localThread = readCachedChats(uidValue)[summary.id] ?? null;
+
+    const applyThread = async (thread: ChatThread) => {
+      skipNextChatSaveRef.current = true;
+      activeChatIdRef.current = thread.id;
+      setActiveChatId(thread.id);
+      setActiveChatRenamed(true);
+      setActiveChatTitleOverride(thread.title);
+      const msgs = Array.isArray(thread.messages) ? (thread.messages as ChatMessage[]) : [];
+      setMessages(msgs);
+
+      const linkedJobId =
+        thread.activeJobId ??
+        ([...msgs]
+          .reverse()
+          .find((m) => m.role === "assistant" && m.kind === "execution") as
+          | { jobId: string }
+          | undefined)?.jobId ??
+        null;
+
+      if (linkedJobId) {
+        const cachedJob = readCachedJobs(uidValue)[linkedJobId] ?? null;
+        setActiveJobId(linkedJobId);
+        setActiveJob(cachedJob);
+        setInspectorOpen(true);
+        try {
+          const r = await fetch(`/api/jobs/${linkedJobId}`, { cache: "no-store" });
+          if (r.ok) {
+            const loaded = ((await r.json()) as { job: ClientJob }).job;
+            setActiveJob(loaded);
+            saveCachedJob(loaded, uidValue);
+          } else if (
+            r.status === 404 &&
+            cachedJob?.sandboxId &&
+            (apiKeyRef.current.trim() || userRef.current?.hasE2bApiKey)
+          ) {
+            const tr = await fetch(`/api/jobs/${linkedJobId}/tick`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                apiKey: apiKeyRef.current.trim() || undefined,
+                fallbackJob: toFallbackSnapshot(cachedJob),
+              }),
+              cache: "no-store",
+            });
+            if (tr.ok) {
+              const td = (await tr.json()) as { job: ClientJob; tickWarning?: string };
+              setActiveJob(td.job);
+              saveCachedJob(td.job, uidValue);
+              setTickWarning(td.tickWarning ?? null);
+            }
+          }
+        } catch {
+          /* cached job already displayed */
+        }
+      } else {
+        setActiveJobId(null);
+        setActiveJob(null);
+      }
+    };
+
+    if (localThread) {
+      await applyThread(localThread);
+    }
+
+    if (uidValue) {
+      setLoadingChatId(summary.id);
+      try {
+        const res = await fetch(`/api/chats/${summary.id}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = (await res.json()) as { chat?: ChatThread };
+          if (data.chat && (!localThread || data.chat.updatedAt >= localThread.updatedAt)) {
+            saveCachedChat(data.chat, uidValue);
+            await applyThread(data.chat);
+          }
+        }
+      } catch {
+        /* local fallback already displayed */
+      } finally {
+        setLoadingChatId(null);
+      }
+    }
+  }, []);
+
+  const commitRenameChat = useCallback(async (chatId: string, rawTitle: string) => {
+    const title = rawTitle.trim().slice(0, 140);
+    setEditingChatId(null);
+    if (!title) return;
+    const uidValue = userRef.current?.id ?? null;
+    const cached = readCachedChats(uidValue)[chatId];
+    if (cached) {
+      saveCachedChat({ ...cached, title, updatedAt: nowIso() }, uidValue);
+    }
+    setSavedChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, title } : c)));
+    if (activeChatIdRef.current === chatId) {
+      setActiveChatRenamed(true);
+      setActiveChatTitleOverride(title);
+    }
+    if (uidValue) {
+      try {
+        await fetch(`/api/chats/${chatId}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ title }),
+        });
+      } catch {
+        /* kept locally */
+      }
+    }
+  }, []);
+
+  const deleteSavedChat = useCallback(
+    async (chatId: string) => {
+      const uidValue = userRef.current?.id ?? null;
+      removeCachedChat(chatId, uidValue);
+      setSavedChats((prev) => prev.filter((c) => c.id !== chatId));
+      if (activeChatIdRef.current === chatId) {
+        startNewTask();
+      }
+      if (uidValue) {
+        try {
+          await fetch(`/api/chats/${chatId}`, { method: "DELETE" });
+        } catch {
+          /* already removed locally */
+        }
+      }
+    },
+    [startNewTask],
+  );
 
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -544,7 +1132,13 @@ export function AgentWorkspace() {
     setPlanError(null);
     setActionError(null);
     setTickWarning(null);
-    const cached = readCachedJobs()[item.id] ?? null;
+    const uidValue = userRef.current?.id ?? null;
+    const cached = readCachedJobs(uidValue)[item.id] ?? null;
+    skipNextChatSaveRef.current = true;
+    activeChatIdRef.current = null;
+    setActiveChatId(null);
+    setActiveChatRenamed(false);
+    setActiveChatTitleOverride(null);
     setActiveJobId(item.id);
     setActiveJob(cached);
     setMessages([
@@ -569,13 +1163,17 @@ export function AgentWorkspace() {
       if (res.ok) {
         const loaded = ((await res.json()) as { job: ClientJob }).job;
         setActiveJob(loaded);
-        saveCachedJob(loaded);
-      } else if (res.status === 404 && cached?.sandboxId && apiKeyRef.current.trim()) {
+        saveCachedJob(loaded, uidValue);
+      } else if (
+        res.status === 404 &&
+        cached?.sandboxId &&
+        (apiKeyRef.current.trim() || userRef.current?.hasE2bApiKey)
+      ) {
         const tickRes = await fetch(`/api/jobs/${item.id}/tick`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            apiKey: apiKeyRef.current.trim(),
+            apiKey: apiKeyRef.current.trim() || undefined,
             fallbackJob: toFallbackSnapshot(cached),
           }),
           cache: "no-store",
@@ -583,7 +1181,7 @@ export function AgentWorkspace() {
         if (tickRes.ok) {
           const data = (await tickRes.json()) as { job: ClientJob; tickWarning?: string };
           setActiveJob(data.job);
-          saveCachedJob(data.job);
+          saveCachedJob(data.job, uidValue);
           setTickWarning(data.tickWarning ?? null);
         }
       }
@@ -596,20 +1194,21 @@ export function AgentWorkspace() {
   const attachSandbox = useCallback(
     async (sandboxId: string) => {
       const key = apiKeyRef.current.trim();
-      if (!key) {
+      const hasKey = Boolean(key || userRef.current?.hasE2bApiKey);
+      if (!hasKey) {
         setSettingsOpen(true);
-        throw new Error("Enter your E2B API key first.");
+        throw new Error("Enter your E2B API key first (or save one to your account).");
       }
       const res = await fetch("/api/sandboxes", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ apiKey: key, attachSandboxId: sandboxId.trim() }),
+        body: JSON.stringify({ apiKey: key || undefined, attachSandboxId: sandboxId.trim() }),
       });
       const data = (await res.json()) as { job?: ClientJob; error?: string };
       if (!res.ok || !data.job) {
         throw new Error(data.error ?? "Could not attach to that E2B sandbox.");
       }
-      saveCachedJob(data.job);
+      saveCachedJob(data.job, userRef.current?.id ?? null);
       setSelection(null);
       setPlanError(null);
       setActionError(null);
@@ -641,7 +1240,8 @@ export function AgentWorkspace() {
 
   const syncLiveSandboxes = useCallback(async () => {
     const key = apiKeyRef.current.trim();
-    if (!key) {
+    const hasKey = Boolean(key || userRef.current?.hasE2bApiKey);
+    if (!hasKey) {
       setSettingsOpen(true);
       return;
     }
@@ -650,7 +1250,7 @@ export function AgentWorkspace() {
       const res = await fetch("/api/sandboxes", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ apiKey: key }),
+        body: JSON.stringify({ apiKey: key || undefined }),
       });
       const data = (await res.json()) as {
         sandboxes?: { sandboxId: string; state: string; label: string; jobId: string | null }[];
@@ -681,7 +1281,7 @@ export function AgentWorkspace() {
 
   const deleteHistoryJob = useCallback(
     async (id: string) => {
-      removeCachedJob(id);
+      removeCachedJob(id, userRef.current?.id ?? null);
       setHistory((h) => h.filter((x) => x.id !== id));
       if (activeJobId === id) {
         startNewTask();
@@ -997,7 +1597,7 @@ export function AgentWorkspace() {
       if (!res.ok) setActionError(data.error ?? "Failed to pause sandbox.");
       else if (data.job) {
         setActiveJob(data.job);
-        saveCachedJob(data.job);
+        saveCachedJob(data.job, userRef.current?.id ?? null);
       } else {
         await refreshActiveJob(true);
       }
@@ -1016,7 +1616,7 @@ export function AgentWorkspace() {
       urlOverrides?: Record<string, string>;
     }) => {
       if (!activeJobId) return;
-      if (!apiKey.trim()) {
+      if (!apiKey.trim() && !userRef.current?.hasE2bApiKey) {
         setSettingsOpen(true);
         return;
       }
@@ -1028,9 +1628,9 @@ export function AgentWorkspace() {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            apiKey,
+            apiKey: apiKey.trim() || undefined,
             password: opts?.password ?? "",
-            gdriveToken: readSavedGDriveToken(),
+            gdriveToken: readSavedGDriveToken() || undefined,
             relayDest: opts?.relayDest,
             urlOverrides: opts?.urlOverrides,
             fallbackJob: getFallback(),
@@ -1040,7 +1640,7 @@ export function AgentWorkspace() {
         if (!res.ok) setActionError(data.error ?? "Could not resume sandbox.");
         else if (data.job) {
           setActiveJob(data.job);
-          saveCachedJob(data.job);
+          saveCachedJob(data.job, userRef.current?.id ?? null);
         } else {
           setActiveJob((j) => (j ? { ...j, status: "running", error: null } : j));
           await refreshActiveJob(true);
@@ -1057,7 +1657,7 @@ export function AgentWorkspace() {
   const handleHandoff = useCallback(
     async (opts?: { relayDest?: CloudDestination; password?: string }) => {
       if (!activeJobId) return;
-      if (!apiKey.trim()) {
+      if (!apiKey.trim() && !userRef.current?.hasE2bApiKey) {
         setSettingsOpen(true);
         return;
       }
@@ -1069,9 +1669,9 @@ export function AgentWorkspace() {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            apiKey,
+            apiKey: apiKey.trim() || undefined,
             password: opts?.password ?? "",
-            gdriveToken: readSavedGDriveToken(),
+            gdriveToken: readSavedGDriveToken() || undefined,
             relayDest: opts?.relayDest,
             fallbackJob: getFallback(),
           }),
@@ -1080,7 +1680,7 @@ export function AgentWorkspace() {
         if (!res.ok) setActionError(data.error ?? "Could not hand off job.");
         else if (data.job) {
           setActiveJob(data.job);
-          saveCachedJob(data.job);
+          saveCachedJob(data.job, userRef.current?.id ?? null);
         } else {
           setActiveJob((j) => (j ? { ...j, status: "running", error: null } : j));
           await refreshActiveJob(true);
@@ -1103,12 +1703,12 @@ export function AgentWorkspace() {
       const res = await fetch(`/api/jobs/${activeJobId}/stop`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ apiKey, fallbackJob: getFallback() }),
+        body: JSON.stringify({ apiKey: apiKey.trim() || undefined, fallbackJob: getFallback() }),
       });
       const data = (await res.json().catch(() => ({}))) as { job?: ClientJob };
       if (data.job) {
         setActiveJob(data.job);
-        saveCachedJob(data.job);
+        saveCachedJob(data.job, userRef.current?.id ?? null);
       } else {
         await refreshActiveJob(false);
       }
@@ -1128,14 +1728,18 @@ export function AgentWorkspace() {
         const res = await fetch(`/api/jobs/${activeJobId}/upload`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ apiKey, ...dest, fallbackJob: getFallback() }),
+          body: JSON.stringify({
+            apiKey: apiKey.trim() || undefined,
+            ...dest,
+            fallbackJob: getFallback(),
+          }),
         });
         const data = (await res.json()) as { job?: ClientJob; error?: string };
         if (!res.ok) setActionError(data.error ?? "Could not start cloud upload.");
         else {
           if (data.job) {
             setActiveJob(data.job);
-            saveCachedJob(data.job);
+            saveCachedJob(data.job, userRef.current?.id ?? null);
           } else {
             setActiveJob((j) => (j ? { ...j, status: "uploading", error: null } : j));
           }
@@ -1157,7 +1761,7 @@ export function AgentWorkspace() {
       setPlanError(null);
       setActionError(null);
       setTickWarning(null);
-      if (!apiKey.trim()) {
+      if (!apiKey.trim() && !userRef.current?.hasE2bApiKey) {
         setSettingsOpen(true);
         return;
       }
@@ -1167,7 +1771,7 @@ export function AgentWorkspace() {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            apiKey,
+            apiKey: apiKey.trim() || undefined,
             type: payload.selection.type,
             urls: payload.selection.urls,
             nameHints: payload.selection.nameHints,
@@ -1176,7 +1780,7 @@ export function AgentWorkspace() {
             client: payload.client,
             password: payload.password,
             customHeaders: payload.customHeaders,
-            gdriveToken: payload.gdriveToken || readSavedGDriveToken(),
+            gdriveToken: payload.gdriveToken || readSavedGDriveToken() || undefined,
             endlessMode: payload.endlessMode,
             windowMinutes: payload.windowMinutes,
             concurrency: payload.concurrency,
@@ -1195,7 +1799,7 @@ export function AgentWorkspace() {
         }
         setSelection(null);
         if (data.job) {
-          saveCachedJob(data.job);
+          saveCachedJob(data.job, userRef.current?.id ?? null);
           setActiveJob(data.job);
         } else {
           setActiveJob(null);
@@ -1573,10 +2177,29 @@ export function AgentWorkspace() {
   };
 
   const threadTitle = useMemo(() => {
+    if (activeChatRenamed && activeChatTitleOverride) return activeChatTitleOverride;
     if (activeJob) return activeJob.sourceLabel;
     if (selection) return selection.label;
+    if (messages.length > 0) return deriveChatTitle(messages, activeJob, selection);
     return "New fetch task";
-  }, [activeJob, selection]);
+  }, [activeChatRenamed, activeChatTitleOverride, activeJob, messages, selection]);
+
+  const historyStatusById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const h of history) m.set(h.id, h.status);
+    if (activeJob) m.set(activeJob.id, activeJob.status);
+    return m;
+  }, [history, activeJob]);
+
+  const filteredChats = useMemo(() => {
+    const q = chatSearch.trim().toLowerCase();
+    if (!q) return savedChats;
+    return savedChats.filter(
+      (c) =>
+        c.title.toLowerCase().includes(q) ||
+        (c.preview ?? "").toLowerCase().includes(q),
+    );
+  }, [savedChats, chatSearch]);
 
   const activeFailedCount = activeJob?.progress?.failedVolumes ?? 0;
 
@@ -1648,7 +2271,7 @@ export function AgentWorkspace() {
           </button>
         </div>
 
-        <div className="p-3">
+        <div className="space-y-2 p-3 pb-2">
           <button
             type="button"
             onClick={startNewTask}
@@ -1656,107 +2279,337 @@ export function AgentWorkspace() {
           >
             <span className="inline-flex items-center gap-2">
               <Plus className="h-3.5 w-3.5 text-emerald-400" />
-              New task
+              New chat
             </span>
             <kbd className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
               ⌘K
             </kbd>
           </button>
+
+          {/* Chats | Runs switcher */}
+          <div className="grid grid-cols-2 gap-1 rounded-xl border border-white/[0.06] bg-[#09090b] p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setSidebarTab("chats")}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1 font-medium transition ${
+                sidebarTab === "chats"
+                  ? "bg-white/[0.09] text-zinc-100"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              <MessageSquare className="h-3 w-3" />
+              Chats
+              {savedChats.length > 0 && (
+                <span className="font-mono text-[9px] text-zinc-400">{savedChats.length}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarTab("runs")}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1 font-medium transition ${
+                sidebarTab === "runs"
+                  ? "bg-white/[0.09] text-zinc-100"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              <Layers className="h-3 w-3" />
+              Runs
+              {history.length > 0 && (
+                <span className="font-mono text-[9px] text-zinc-400">{history.length}</span>
+              )}
+            </button>
+          </div>
         </div>
 
         <div className="min-h-0 flex-1 overflow-auto px-2.5 pb-3">
-          <div className="flex items-center justify-between px-2 pb-1.5 pt-1">
-            <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Recent runs
-            </p>
-            <button
-              type="button"
-              onClick={() => void syncLiveSandboxes()}
-              disabled={syncingSandboxes}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-500 transition hover:bg-white/[0.06] hover:text-emerald-300 disabled:opacity-40"
-              title="Discover & reconnect to running or paused E2B sandboxes"
-            >
-              <RefreshCw className={`h-2.5 w-2.5 ${syncingSandboxes ? "animate-spin" : ""}`} />
-              Sync E2B
-            </button>
-          </div>
-          {history.length === 0 ? (
-            <p className="px-2 py-4 text-[11px] leading-relaxed text-zinc-600">
-              Your sandbox runs will appear here with volume progress &amp; pause/resume checkpoints.
-            </p>
+          {sidebarTab === "chats" ? (
+            <>
+              <div className="flex items-center justify-between px-2 pb-1.5 pt-1">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                  {user ? "Saved chats" : "Local chats"}
+                </p>
+                {!user && savedChats.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthModalMode("register");
+                      setAuthModalOpen(true);
+                    }}
+                    className="text-[10px] text-emerald-400 hover:text-emerald-300"
+                  >
+                    Sync account
+                  </button>
+                )}
+              </div>
+
+              {savedChats.length >= 4 && (
+                <div className="relative mb-2 px-1">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-zinc-600" />
+                  <input
+                    type="text"
+                    value={chatSearch}
+                    onChange={(e) => setChatSearch(e.target.value)}
+                    placeholder="Filter chats…"
+                    aria-label="Filter saved chats"
+                    className="w-full rounded-lg border border-white/[0.07] bg-[#09090b] py-1 pl-7 pr-2 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-500/40 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              {filteredChats.length === 0 ? (
+                <p className="px-2 py-4 text-[11px] leading-relaxed text-zinc-600">
+                  {savedChats.length === 0
+                    ? user
+                      ? "Your conversations & scan results will save automatically to your account."
+                      : "Start a chat — or sign in to save your E2B API key and previous chats to your account."
+                    : "No chats match that filter."}
+                </p>
+              ) : (
+                <ul className="space-y-0.5">
+                  {filteredChats.map((c) => {
+                    const selected = activeChatId === c.id;
+                    const isEditing = editingChatId === c.id;
+                    const jobStatus = c.activeJobId ? historyStatusById.get(c.activeJobId) : undefined;
+                    return (
+                      <li key={c.id} className="group relative">
+                        {isEditing ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void commitRenameChat(c.id, editingChatTitle);
+                            }}
+                            className="flex items-center gap-1 rounded-xl bg-white/[0.08] px-2 py-1.5"
+                          >
+                            <input
+                              autoFocus
+                              type="text"
+                              value={editingChatTitle}
+                              onChange={(e) => setEditingChatTitle(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") setEditingChatId(null);
+                              }}
+                              maxLength={140}
+                              className="min-w-0 flex-1 bg-transparent text-xs text-zinc-100 focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              aria-label="Save chat title"
+                              className="rounded p-0.5 text-emerald-400 hover:bg-white/10"
+                            >
+                              <Check className="h-3 w-3" />
+                            </button>
+                          </form>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void openSavedChat(c)}
+                              className={`flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left transition ${
+                                selected
+                                  ? "bg-white/[0.08] text-zinc-100"
+                                  : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                              }`}
+                            >
+                              {loadingChatId === c.id ? (
+                                <Loader2 className="mt-1 h-2.5 w-2.5 shrink-0 animate-spin text-emerald-400" />
+                              ) : jobStatus ? (
+                                <span
+                                  className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${statusDotClass(jobStatus)}`}
+                                />
+                              ) : (
+                                <MessageSquare className="mt-1 h-3 w-3 shrink-0 text-zinc-600" />
+                              )}
+                              <div className="min-w-0 flex-1 pr-9">
+                                <p className="truncate text-xs font-medium text-zinc-200">
+                                  {c.title}
+                                </p>
+                                <p className="mt-0.5 flex items-center gap-1.5 text-[10px] text-zinc-500">
+                                  <span className="truncate">
+                                    {c.preview ?? `${c.messageCount} msg`}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[9px] text-zinc-600">
+                                    {formatRelativeShort(c.updatedAt)}
+                                  </span>
+                                </p>
+                              </div>
+                            </button>
+                            <div className="absolute right-1.5 top-2 flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingChatId(c.id);
+                                  setEditingChatTitle(c.title);
+                                }}
+                                aria-label={`Rename ${c.title}`}
+                                className="rounded p-1 text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200"
+                              >
+                                <Pencil className="h-2.5 w-2.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void deleteSavedChat(c.id);
+                                }}
+                                aria-label={`Delete ${c.title}`}
+                                className="rounded p-1 text-zinc-500 hover:bg-white/[0.08] hover:text-rose-400"
+                              >
+                                <Trash2 className="h-2.5 w-2.5" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </>
           ) : (
-            <ul className="space-y-0.5">
-              {history.map((h) => {
-                const selected = activeJobId === h.id;
-                const isRunning = ACTIVE_STATUSES.includes(h.status);
-                return (
-                  <li key={h.id} className="group relative">
-                    <button
-                      type="button"
-                      onClick={() => void openHistoryJob(h)}
-                      className={`flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition ${
-                        selected
-                          ? "bg-white/[0.08] text-zinc-100"
-                          : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
-                      }`}
-                    >
-                      <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${statusDotClass(h.status)}`} />
-                      <div className="min-w-0 flex-1 pr-4">
-                        <p className="truncate text-xs font-medium text-zinc-200">
-                          {h.resultName ?? h.sourceLabel}
-                        </p>
-                        <p className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-zinc-500">
-                          <span className="uppercase">{h.sourceType}</span>
-                          {h.totalVolumes > 1 && (
-                            <span>
-                              {h.completedVolumes}/{h.totalVolumes}
-                            </span>
-                          )}
-                          {h.cycleCount > 1 && <span className="text-emerald-400/80">C{h.cycleCount}</span>}
-                          {h.deliveryMode === "relay" && <span className="text-sky-400/80">relay</span>}
-                        </p>
-                      </div>
-                    </button>
-                    {!isRunning && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void deleteHistoryJob(h.id);
-                        }}
-                        aria-label={`Remove ${h.sourceLabel}`}
-                        className="absolute right-2 top-2 rounded p-1 text-zinc-600 opacity-0 transition hover:bg-white/[0.08] hover:text-rose-400 group-hover:opacity-100"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+            <>
+              <div className="flex items-center justify-between px-2 pb-1.5 pt-1">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                  Recent runs
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void syncLiveSandboxes()}
+                  disabled={syncingSandboxes}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-500 transition hover:bg-white/[0.06] hover:text-emerald-300 disabled:opacity-40"
+                  title="Discover & reconnect to running or paused E2B sandboxes"
+                >
+                  <RefreshCw className={`h-2.5 w-2.5 ${syncingSandboxes ? "animate-spin" : ""}`} />
+                  Sync E2B
+                </button>
+              </div>
+              {history.length === 0 ? (
+                <p className="px-2 py-4 text-[11px] leading-relaxed text-zinc-600">
+                  Your sandbox runs will appear here with volume progress &amp; pause/resume checkpoints.
+                </p>
+              ) : (
+                <ul className="space-y-0.5">
+                  {history.map((h) => {
+                    const selected = activeJobId === h.id;
+                    const isRunning = ACTIVE_STATUSES.includes(h.status);
+                    return (
+                      <li key={h.id} className="group relative">
+                        <button
+                          type="button"
+                          onClick={() => void openHistoryJob(h)}
+                          className={`flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition ${
+                            selected
+                              ? "bg-white/[0.08] text-zinc-100"
+                              : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                          }`}
+                        >
+                          <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${statusDotClass(h.status)}`} />
+                          <div className="min-w-0 flex-1 pr-4">
+                            <p className="truncate text-xs font-medium text-zinc-200">
+                              {h.resultName ?? h.sourceLabel}
+                            </p>
+                            <p className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-zinc-500">
+                              <span className="uppercase">{h.sourceType}</span>
+                              {h.totalVolumes > 1 && (
+                                <span>
+                                  {h.completedVolumes}/{h.totalVolumes}
+                                </span>
+                              )}
+                              {h.cycleCount > 1 && <span className="text-emerald-400/80">C{h.cycleCount}</span>}
+                              {h.deliveryMode === "relay" && <span className="text-sky-400/80">relay</span>}
+                            </p>
+                          </div>
+                        </button>
+                        {!isRunning && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void deleteHistoryJob(h.id);
+                            }}
+                            aria-label={`Remove ${h.sourceLabel}`}
+                            className="absolute right-2 top-2 rounded p-1 text-zinc-600 opacity-0 transition hover:bg-white/[0.08] hover:text-rose-400 group-hover:opacity-100"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </>
           )}
         </div>
 
-        {/* Bottom Settings / Key Card */}
-        <div className="border-t border-white/[0.06] p-2.5">
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="flex w-full items-center gap-2.5 rounded-xl border border-white/[0.07] bg-white/[0.02] px-3 py-2.5 text-left transition hover:border-white/[0.15] hover:bg-white/[0.04]"
-          >
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.05]">
-              <KeyRound className={`h-3.5 w-3.5 ${apiKey.trim() ? "text-emerald-400" : "text-amber-400"}`} />
-            </div>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-xs font-medium text-zinc-200">
-                {apiKey.trim() ? "E2B key connected" : "Add E2B API key"}
-              </p>
-              <p className="truncate text-[10px] text-zinc-500">
-                {defaults.endlessMode ? `Endless · ${defaults.windowMinutes}m cycles` : `${defaults.windowMinutes}m TTL`} · {defaults.concurrency}× conc.
-              </p>
-            </div>
-            <Settings2 className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-          </button>
+        {/* Bottom Account & Settings Cards */}
+        <div className="space-y-1.5 border-t border-white/[0.06] p-2.5">
+          <div className="flex items-center gap-1.5">
+            {user ? (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-white/[0.07] bg-white/[0.02] px-2.5 py-2 text-left transition hover:border-emerald-500/35 hover:bg-white/[0.05]"
+              >
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-[11px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
+                  {getUserInitials(user)}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-medium text-zinc-100">{user.displayName}</p>
+                  <p className="flex items-center gap-1 truncate text-[10px] text-zinc-500">
+                    {user.hasE2bApiKey ? (
+                      <>
+                        <Lock className="h-2.5 w-2.5 shrink-0 text-emerald-400" />
+                        <span className="truncate font-mono text-emerald-400/90">
+                          {user.e2bApiKeyHint ?? "Key saved"}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="truncate text-amber-400/90">No saved E2B key</span>
+                    )}
+                  </p>
+                </div>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthModalMode("login");
+                  setAuthModalOpen(true);
+                }}
+                className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.07] px-3 py-2 text-left transition hover:border-emerald-500/45 hover:bg-emerald-500/[0.12]"
+              >
+                <LogIn className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-medium text-emerald-200">Sign in</p>
+                  <p className="truncate text-[10px] text-emerald-300/70">Save key &amp; chats</p>
+                </div>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="Sandbox & E2B settings"
+              aria-label="Open sandbox settings"
+              className="flex h-[46px] w-[40px] shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.02] text-zinc-400 transition hover:border-white/[0.18] hover:bg-white/[0.06] hover:text-zinc-100"
+            >
+              <Settings2 className="h-4 w-4" />
+            </button>
+          </div>
+
+          {!user && (
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[10px] text-zinc-500 transition hover:bg-white/[0.04] hover:text-zinc-300"
+            >
+              <KeyRound className={`h-3 w-3 shrink-0 ${hasAnyApiKey ? "text-emerald-400" : "text-amber-400"}`} />
+              <span className="truncate">
+                {hasAnyApiKey ? "Session E2B key ready" : "Guest mode · add E2B key"}
+              </span>
+            </button>
+          )}
         </div>
       </aside>
 
@@ -1780,11 +2633,37 @@ export function AgentWorkspace() {
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              className="hidden items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:border-emerald-500/40 sm:inline-flex"
+              className="hidden items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:border-emerald-500/40 md:inline-flex"
             >
               <InfinityIcon className={`h-3 w-3 ${defaults.endlessMode ? "text-emerald-400" : "text-zinc-500"}`} />
               {defaults.endlessMode ? "Endless Mode" : "Single-shot"}
             </button>
+
+            {user ? (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-emerald-500/40 hover:bg-white/[0.07]"
+                title={`${user.displayName} (${user.email})`}
+              >
+                <span className="flex h-4 w-4 items-center justify-center rounded bg-emerald-500/20 text-[9px] font-semibold text-emerald-300">
+                  {getUserInitials(user)}
+                </span>
+                <span className="hidden max-w-[100px] truncate sm:inline">{user.displayName}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthModalMode("login");
+                  setAuthModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20"
+              >
+                <LogIn className="h-3 w-3" />
+                <span>Sign in</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -2029,6 +2908,7 @@ export function AgentWorkspace() {
                           <ExecutionCard
                             job={activeJob}
                             apiKey={apiKey}
+                            hasSavedApiKey={hasSavedApiKey}
                             onOpenSettings={() => setSettingsOpen(true)}
                             onOpenInspector={(t) => {
                               setInspectorTab(t);
@@ -2068,6 +2948,8 @@ export function AgentWorkspace() {
                     <PlanCard
                       selection={selection}
                       apiKey={apiKey}
+                      hasSavedApiKey={hasSavedApiKey}
+                      savedKeyHint={user?.e2bApiKeyHint ?? null}
                       onOpenSettings={() => setSettingsOpen(true)}
                       defaultEndless={defaults.endlessMode}
                       defaultWindow={defaults.windowMinutes}
@@ -2146,7 +3028,10 @@ export function AgentWorkspace() {
               </div>
             </div>
             <p className="mt-2 text-center text-[10px] text-zinc-600">
-              Only download content you have the right to access · API keys &amp; cloud credentials live strictly in memory.
+              Only download content you have the right to access ·{" "}
+              {user
+                ? "Signed in — chats auto-save & API keys are encrypted with AES-256-GCM."
+                : "Sign in to save your encrypted E2B API key & previous chats."}
             </p>
           </div>
         </div>
@@ -2181,9 +3066,34 @@ export function AgentWorkspace() {
         rememberKey={rememberKey}
         setRememberKey={setRememberKey}
         defaults={defaults}
-        setDefaults={setDefaults}
+        setDefaults={handleDefaultsChange}
         storageBackend={storageBackend}
+        user={user}
+        onOpenAuth={(m) => {
+          setAuthModalMode(m);
+          setAuthModalOpen(true);
+        }}
+        onSaveAccountKey={handleSaveAccountKey}
         onAttachSandbox={attachSandbox}
+      />
+
+      {/* ACCOUNT / AUTH MODAL */}
+      <AuthModal
+        key={`${user?.id ?? "guest"}-${authModalMode}-${authModalOpen ? "open" : "closed"}`}
+        open={authModalOpen}
+        initialMode={authModalMode}
+        onClose={() => setAuthModalOpen(false)}
+        user={user}
+        storageInfo={storageInfo}
+        sessionApiKey={apiKey}
+        defaults={defaults}
+        onAuthenticated={handleAuthenticated}
+        onUserUpdated={(u, info) => {
+          setUser(u);
+          userRef.current = u;
+          if (info) setStorageInfo(info);
+        }}
+        onSignedOut={handleSignedOut}
       />
     </div>
   );

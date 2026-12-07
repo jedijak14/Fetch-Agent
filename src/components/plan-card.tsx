@@ -51,6 +51,8 @@ const labelCls = "mb-1 block text-[11px] font-medium text-zinc-400";
 export function PlanCard({
   selection,
   apiKey,
+  hasSavedApiKey = false,
+  savedKeyHint = null,
   onOpenSettings,
   defaultEndless,
   defaultWindow,
@@ -63,6 +65,8 @@ export function PlanCard({
 }: {
   selection: ActiveSelection;
   apiKey: string;
+  hasSavedApiKey?: boolean;
+  savedKeyHint?: string | null;
   onOpenSettings: () => void;
   defaultEndless: boolean;
   defaultWindow: number;
@@ -473,7 +477,7 @@ export function PlanCard({
 
         {/* Action Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
-          {!apiKey.trim() ? (
+          {!apiKey.trim() && !hasSavedApiKey ? (
             <button
               type="button"
               onClick={onOpenSettings}
@@ -485,7 +489,9 @@ export function PlanCard({
           ) : (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              E2B key ready in memory
+              {apiKey.trim()
+                ? "E2B key ready in memory"
+                : `Account key ready (${savedKeyHint ?? "saved"})`}
             </span>
           )}
 
@@ -493,7 +499,7 @@ export function PlanCard({
             type="button"
             disabled={launching}
             onClick={() => {
-              if (!apiKey.trim()) {
+              if (!apiKey.trim() && !hasSavedApiKey) {
                 onOpenSettings();
                 return;
               }
