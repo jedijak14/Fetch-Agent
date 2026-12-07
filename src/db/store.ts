@@ -8,6 +8,7 @@ import {
   parseJsonSafe,
   type ClientJob,
   type HistoryItem,
+  type JobFallbackSnapshot,
   type JobManifestMeta,
   type JobProgress,
 } from "@/lib/client-types";
@@ -214,6 +215,94 @@ export async function getJob(id: string): Promise<Job | null> {
     const item = state.jobs[id];
     return item ? toJobRecord(item) : null;
   });
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function safeDate(raw: string | null | undefined): Date | null {
+  if (!raw || typeof raw !== "string") return null;
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Fetches a job by ID, or — when running without Postgres on stateless serverless instances
+ * (like Vercel Hobby) — rehydrates the non-secret job snapshot provided by the browser so
+ * sandbox polling, pause, resume, upload, and download keep working across Lambda instances.
+ */
+export async function getOrRehydrateJob(
+  id: string,
+  fallback?: Partial<JobFallbackSnapshot> | null,
+): Promise<Job | null> {
+  const existing = await getJob(id);
+  if (existing) {
+    // If existing row lacks sandboxId (e.g. stale cold file) but fallback has one, backfill safely
+    if (!existing.sandboxId && fallback?.sandboxId && typeof fallback.sandboxId === "string") {
+      await patchJobRecord(id, {
+        sandboxId: fallback.sandboxId.trim().slice(0, 120),
+        status: existing.status === "queued" && typeof fallback.status === "string" ? fallback.status : existing.status,
+      });
+      return (await getJob(id)) ?? existing;
+    }
+    return existing;
+  }
+  if (!UUID_RE.test(id) || !fallback || typeof fallback !== "object") return null;
+  const sourceType =
+    fallback.sourceType === "magnet" || fallback.sourceType === "torrent" ? fallback.sourceType : "rar";
+  const sandboxId =
+    typeof fallback.sandboxId === "string" && fallback.sandboxId.trim()
+      ? fallback.sandboxId.trim().slice(0, 120)
+      : null;
+  if (!sandboxId && !fallback.manifest) return null;
+
+  const allowedStatuses = new Set([
+    "queued",
+    "running",
+    "cycling",
+    "paused",
+    "uploading",
+    "ready",
+    "delivered",
+    "failed",
+    "cancelled",
+    "closed",
+  ]);
+  const status =
+    typeof fallback.status === "string" && allowedStatuses.has(fallback.status)
+      ? fallback.status
+      : "running";
+
+  const created = await createJob({
+    id,
+    status,
+    sourceType,
+    sourceLabel:
+      typeof fallback.sourceLabel === "string" && fallback.sourceLabel.trim()
+        ? fallback.sourceLabel.trim().slice(0, 200)
+        : "Reconnected sandbox",
+    pageUrl: typeof fallback.pageUrl === "string" ? fallback.pageUrl.slice(0, 2000) : null,
+    client: typeof fallback.client === "string" ? fallback.client.slice(0, 32) : null,
+    sandboxId,
+    resultPath: typeof fallback.resultPath === "string" ? fallback.resultPath.slice(0, 512) : null,
+    resultName: typeof fallback.resultName === "string" ? fallback.resultName.slice(0, 256) : null,
+    resultSize:
+      typeof fallback.resultSize === "number" && Number.isFinite(fallback.resultSize)
+        ? fallback.resultSize
+        : null,
+    deliveredTo: typeof fallback.deliveredTo === "string" ? fallback.deliveredTo.slice(0, 256) : null,
+    expiresAt: safeDate(fallback.expiresAt),
+    endlessMode: fallback.endlessMode !== false,
+    windowMinutes: Math.min(Math.max(Math.round(Number(fallback.windowMinutes) || 58), 5), 1440),
+    cycleCount: Math.max(1, Math.round(Number(fallback.cycleCount) || 1)),
+    cycleStartedAt: safeDate(fallback.cycleStartedAt),
+    totalRuntimeSec: Math.max(0, Math.round(Number(fallback.totalRuntimeSec) || 0)),
+    pausedAt: safeDate(fallback.pausedAt),
+    deliveryMode: fallback.deliveryMode === "relay" ? "relay" : "sandbox",
+    manifestJson: fallback.manifest ? JSON.stringify(fallback.manifest) : null,
+    progressJson: fallback.progress ? JSON.stringify(fallback.progress) : null,
+    logs: sandboxId ? `Reconnected to E2B sandbox ${sandboxId}...\n` : "",
+  });
+  return created;
 }
 
 export async function createJob(values: NewJob): Promise<Job> {

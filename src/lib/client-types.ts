@@ -1,4 +1,7 @@
+import type { GDriveDestination } from "./gdrive";
 import type { ManifestEntry } from "./rar-utils";
+
+export type { GDriveDestination };
 
 export type SourceType = "rar" | "magnet" | "torrent";
 export type DeliveryMode = "sandbox" | "relay";
@@ -156,7 +159,61 @@ export type CloudDestination =
       secretAccessKey: string;
       sessionToken: string;
     }
+  | GDriveDestination
   | { mode: "rclone"; config: string; dest: string };
+
+/** Non-secret snapshot sent by the browser so stateless serverless endpoints can reconnect across cold Lambdas. */
+export type JobFallbackSnapshot = {
+  id: string;
+  status: string;
+  sourceType: string;
+  sourceLabel: string;
+  pageUrl: string | null;
+  client: string | null;
+  sandboxId: string | null;
+  resultPath: string | null;
+  resultName: string | null;
+  resultSize: number | null;
+  deliveredTo: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+  endlessMode: boolean;
+  windowMinutes: number;
+  cycleCount: number;
+  cycleStartedAt: string | null;
+  totalRuntimeSec: number;
+  pausedAt: string | null;
+  deliveryMode: string;
+  manifest: JobManifestMeta | null;
+  progress: JobProgress | null;
+};
+
+export function toFallbackSnapshot(job: ClientJob): JobFallbackSnapshot {
+  return {
+    id: job.id,
+    status: job.status,
+    sourceType: job.sourceType,
+    sourceLabel: job.sourceLabel,
+    pageUrl: job.pageUrl,
+    client: job.client,
+    sandboxId: job.sandboxId,
+    resultPath: job.resultPath,
+    resultName: job.resultName,
+    resultSize: job.resultSize,
+    deliveredTo: job.deliveredTo,
+    expiresAt: job.expiresAt,
+    createdAt: job.createdAt,
+    endlessMode: job.endlessMode,
+    windowMinutes: job.windowMinutes,
+    cycleCount: job.cycleCount,
+    cycleStartedAt: job.cycleStartedAt,
+    totalRuntimeSec: job.totalRuntimeSec,
+    pausedAt: job.pausedAt,
+    deliveryMode: job.deliveryMode,
+    manifest: job.manifest,
+    progress: job.progress,
+  };
+}
 
 export const ACTIVE_STATUSES = ["queued", "running", "cycling", "uploading"];
 export const TERMINAL_STATUSES = ["cancelled", "closed"];

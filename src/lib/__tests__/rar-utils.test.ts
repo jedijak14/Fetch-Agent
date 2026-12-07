@@ -12,6 +12,15 @@ import {
 } from "../rar-utils.ts";
 import { PIPELINE_SCRIPT } from "../pipeline-script.ts";
 import { UPLOAD_SCRIPT } from "../upload-script.ts";
+import {
+  buildGDriveRcloneConfig,
+  normalizeGoogleDriveToken,
+  parseGoogleDriveFolderInput,
+  parseGoogleDriveUrl,
+  validateServiceAccountJson,
+} from "../gdrive.ts";
+import { validateCloudDestination } from "../dest-validate.ts";
+import { toFallbackSnapshot } from "../client-types.ts";
 
 test("naturalCompare sorts multi-volume parts numerically", () => {
   const input = [
@@ -138,4 +147,202 @@ test("PIPELINE_SCRIPT passes bash -n syntax validation", () => {
 test("UPLOAD_SCRIPT passes bash -n syntax validation", () => {
   const res = spawnSync("bash", ["-n"], { input: UPLOAD_SCRIPT, encoding: "utf-8" });
   assert.equal(res.status, 0, `UPLOAD_SCRIPT bash syntax error:\n${res.stderr}`);
+  assert.ok(UPLOAD_SCRIPT.includes("gdrive)"), "must support native Google Drive upload");
+  assert.ok(UPLOAD_SCRIPT.includes("upload.pid"), "must track upload PID");
+  assert.ok(UPLOAD_SCRIPT.includes("gdrive-sa.json"), "must clean up service account file");
+});
+
+test("PIPELINE_SCRIPT embedded python3 heredocs compile cleanly (no JS escape corruption)", () => {
+  const pyBlocks = [...PIPELINE_SCRIPT.matchAll(/<<['"]?(PYEOF|PY)['"]?\n([\s\S]*?)\n\1\b/g)];
+  assert.ok(pyBlocks.length >= 4, `expected >=4 embedded Python blocks, found ${pyBlocks.length}`);
+  for (let i = 0; i < pyBlocks.length; i++) {
+    const code = pyBlocks[i][2];
+    const check = spawnSync(
+      "python3",
+      ["-c", "import sys; compile(sys.stdin.read(), f'heredoc_{sys.argv[1]}', 'exec')", String(i)],
+      { input: code, encoding: "utf-8" },
+    );
+    assert.equal(check.status, 0, `Python heredoc #${i} failed syntax check:\n${check.stderr}\n---\n${code}`);
+  }
+  assert.ok(PIPELINE_SCRIPT.includes("worker.pid"), "must write worker.pid");
+  assert.ok(PIPELINE_SCRIPT.includes('"$W/secrets"'), "must scrub secrets directory on exit/pause");
+  assert.ok(PIPELINE_SCRIPT.includes("gd_cookie_"), "must scrub Google Drive cookies");
+});
+
+test("parseGoogleDriveUrl handles files, folders, usercontent, resourcekeys, and non-Drive URLs", () => {
+  const fileView = parseGoogleDriveUrl(
+    "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz012345/view?usp=sharing&resourcekey=0-xyz",
+  );
+  assert.deepEqual(fileView, {
+    kind: "file",
+    id: "1AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+    resourceKey: "0-xyz",
+    canonicalUrl: "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz012345/view?resourcekey=0-xyz",
+  });
+
+  const uc = parseGoogleDriveUrl(
+    "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWxYz012345&export=download",
+  );
+  assert.equal(uc?.kind, "file");
+  assert.equal(uc?.id, "1AbCdEfGhIjKlMnOpQrStUvWxYz012345");
+
+  const folder = parseGoogleDriveUrl(
+    "https://drive.google.com/drive/u/0/folders/0B123456789abcdefghijkLMNOP",
+  );
+  assert.equal(folder?.kind, "folder");
+  assert.equal(folder?.id, "0B123456789abcdefghijkLMNOP");
+
+  const embedded = parseGoogleDriveUrl(
+    "https://drive.google.com/embeddedfolderview?id=0B123456789abcdefghijkLMNOP",
+  );
+  assert.equal(embedded?.kind, "folder");
+  assert.equal(embedded?.id, "0B123456789abcdefghijkLMNOP");
+
+  assert.equal(parseGoogleDriveUrl("https://example.com/file/d/12345678901234567"), null);
+});
+
+test("parseGoogleDriveFolderInput parses URLs, bare IDs, subfolder paths, and blank root", () => {
+  const root = parseGoogleDriveFolderInput("");
+  assert.equal(root.folderId, null);
+  assert.equal(root.subPath, "");
+
+  const fromUrl = parseGoogleDriveFolderInput(
+    "https://drive.google.com/drive/folders/1FolderIdABCDEFGHIJKLMNO?usp=sharing",
+  );
+  assert.equal(fromUrl.folderId, "1FolderIdABCDEFGHIJKLMNO");
+
+  const fromId = parseGoogleDriveFolderInput("1FolderIdABCDEFGHIJKLMNO");
+  assert.equal(fromId.folderId, "1FolderIdABCDEFGHIJKLMNO");
+
+  const fromPath = parseGoogleDriveFolderInput("/Fetch-Agent/Archives 2026/");
+  assert.equal(fromPath.folderId, null);
+  assert.equal(fromPath.subPath, "Fetch-Agent/Archives 2026");
+});
+
+test("Google Drive token, service account validation, and rclone config builder work safely", () => {
+  const bare = normalizeGoogleDriveToken("ya29.a0ARrdaM_example_token_1234567890");
+  assert.ok(bare.ok);
+  assert.equal(bare.bareAccessToken, "ya29.a0ARrdaM_example_token_1234567890");
+  assert.equal(bare.hasRefreshToken, false);
+
+  const rcloneBanner = `Paste the following into your remote machine --->\n${JSON.stringify({
+    access_token: "ya29.test_access_12345",
+    refresh_token: "1//refresh_xyz",
+  })}\n<---End paste`;
+  const fullJson = normalizeGoogleDriveToken(rcloneBanner);
+  assert.ok(fullJson.ok);
+  assert.equal(fullJson.hasRefreshToken, true);
+
+  const bad = normalizeGoogleDriveToken("not-a-token");
+  assert.equal(bad.ok, false);
+
+  const saRaw = JSON.stringify({
+    type: "service_account",
+    client_email: "bot@my-project.iam.gserviceaccount.com",
+    private_key: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
+  });
+  const sa = validateServiceAccountJson(saRaw);
+  assert.ok(sa.ok);
+  assert.equal(sa.clientEmail, "bot@my-project.iam.gserviceaccount.com");
+
+  const cfgOAuth = buildGDriveRcloneConfig(
+    {
+      mode: "gdrive",
+      authMode: "oauth",
+      token: fullJson.tokenJson,
+      clientId: "",
+      clientSecret: "",
+      serviceAccountJson: "",
+      folder: "https://drive.google.com/drive/folders/1FolderIdABCDEFGHIJKLMNO",
+      teamDriveId: "0ADriveId123456789",
+    },
+    "/tmp/fa/state/gdrive-sa.json",
+    undefined,
+    { clientId: "srv-client", clientSecret: "srv-secret" },
+  );
+  assert.ok(cfgOAuth.rcloneConf.includes("type = drive"));
+  assert.ok(cfgOAuth.rcloneConf.includes("client_id = srv-client"));
+  assert.ok(cfgOAuth.rcloneConf.includes("client_secret = srv-secret"));
+  assert.ok(cfgOAuth.rcloneConf.includes("root_folder_id = 1FolderIdABCDEFGHIJKLMNO"));
+  assert.ok(cfgOAuth.rcloneConf.includes("team_drive = 0ADriveId123456789"));
+  assert.equal(cfgOAuth.target, "gdrive:");
+
+  const cfgSa = buildGDriveRcloneConfig(
+    {
+      mode: "gdrive",
+      authMode: "service_account",
+      token: "",
+      clientId: "",
+      clientSecret: "",
+      serviceAccountJson: saRaw,
+      folder: "Backups/2026",
+      teamDriveId: "",
+    },
+    "/tmp/fa/state/gdrive-sa.json",
+  );
+  assert.ok(cfgSa.rcloneConf.includes("service_account_file = /tmp/fa/state/gdrive-sa.json"));
+  assert.equal(cfgSa.target, "gdrive:Backups/2026");
+  assert.ok(!cfgSa.rcloneConf.includes("srv-secret"));
+});
+
+test("validateCloudDestination accepts native Google Drive oauth & service_account and rejects HTTP PUT relay", () => {
+  const okGd = validateCloudDestination({
+    mode: "gdrive",
+    authMode: "oauth",
+    token: "ya29.a0ARrdaM_example_token_1234567890",
+    folder: "MyUploads",
+  });
+  assert.equal(okGd.ok, true);
+
+  const noPut = validateCloudDestination(
+    { mode: "put", url: "https://example.com/upload" },
+    { allowPut: false },
+  );
+  assert.equal(noPut.ok, false);
+});
+
+test("parseBulkLinks and groupArchiveSets classify direct Google Drive files & folders", () => {
+  const input = [
+    "https://drive.google.com/file/d/1FileOne1234567890abcdefg/view?usp=sharing",
+    "https://drive.google.com/file/d/1FileTwo1234567890abcdefg/view?usp=sharing",
+    "https://drive.google.com/drive/folders/1FolderXYZ1234567890abcd",
+  ].join("\n");
+  const parsed = parseBulkLinks(input);
+  assert.equal(parsed.rars.length, 3);
+  const sets = groupArchiveSets(parsed.rars);
+  assert.ok(sets.some((s) => s.format === "gdrive"));
+  assert.ok(sets.some((s) => s.format === "gdrive-folder"));
+});
+
+test("toFallbackSnapshot strips secrets/logs and retains stateless rehydration fields", () => {
+  const snap = toFallbackSnapshot({
+    id: "job-1",
+    status: "running",
+    sourceType: "rar",
+    sourceLabel: "Demo",
+    pageUrl: null,
+    client: "qbittorrent",
+    sandboxId: "sbx_123",
+    resultPath: null,
+    resultName: null,
+    resultSize: 0,
+    logs: "HUGE LOG DATA",
+    error: null,
+    deliveredTo: null,
+    expiresAt: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    endlessMode: true,
+    windowMinutes: 58,
+    cycleCount: 1,
+    cycleStartedAt: "2026-01-01T00:00:00.000Z",
+    totalRuntimeSec: 12,
+    pausedAt: null,
+    deliveryMode: "sandbox",
+    manifest: null,
+    progress: null,
+    serverTracked: false,
+  });
+  assert.equal(snap.sandboxId, "sbx_123");
+  assert.equal("logs" in snap, false);
 });

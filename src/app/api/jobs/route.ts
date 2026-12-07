@@ -1,7 +1,9 @@
 import { after } from "next/server";
 import {
   createJob,
+  getJob,
   listJobs,
+  serializeClientJob,
   serializeHistoryItem,
 } from "@/db/store";
 import {
@@ -13,7 +15,7 @@ import {
 } from "@/lib/client-types";
 import { validateCloudDestination } from "@/lib/dest-validate";
 import { buildManifestEntries, isHttpUrl, isMagnetUrl } from "@/lib/rar-utils";
-import { runJob, type JobInput } from "@/lib/runner";
+import { friendlyError, startJob, type JobInput } from "@/lib/runner";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -121,6 +123,7 @@ export async function POST(req: Request) {
     client: body.client === "aria2" ? "aria2" : "qbittorrent",
     password: typeof body.password === "string" ? body.password : "",
     customHeaders: typeof body.customHeaders === "string" ? body.customHeaders : "",
+    gdriveToken: typeof body.gdriveToken === "string" ? body.gdriveToken : "",
     pageUrl: typeof body.pageUrl === "string" && isHttpUrl(body.pageUrl) ? body.pageUrl : "",
     label,
     endlessMode,
@@ -154,11 +157,27 @@ export async function POST(req: Request) {
     }, ${deliveryMode === "relay" ? "Cloud Relay" : "Sandbox extract"}).\n`,
   });
 
-  // Runs via Next.js after() so serverless runtimes (e.g. Vercel Fluid Compute) keep the background
-  // lifecycle alive after sending the response; secrets live strictly in RAM.
-  after(async () => {
-    await runJob(job.id, apiKey, input);
-  });
-
-  return Response.json({ id: job.id });
+  // Synchronously provision the E2B sandbox & launch run.sh BEFORE returning the response so:
+  // 1) Auth/quota/config errors surface immediately instead of leaving a ghost spinning card.
+  // 2) The client receives the live `sandboxId` right away (critical on stateless Vercel Lambdas).
+  // 3) Only the long-running log follower runs inside Next.js after().
+  try {
+    const followTask = await startJob(job.id, apiKey, input);
+    after(async () => {
+      await followTask();
+    });
+    const started = (await getJob(job.id)) ?? job;
+    return Response.json({
+      id: started.id,
+      job: serializeClientJob(started, true),
+    });
+  } catch (e) {
+    const msg = friendlyError(e);
+    const status = /api key|401|unauthor/i.test(msg)
+      ? 401
+      : /rate limit|quota|429/i.test(msg)
+        ? 429
+        : 502;
+    return Response.json({ error: msg, id: job.id }, { status });
+  }
 }

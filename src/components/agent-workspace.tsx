@@ -23,6 +23,7 @@ import {
   PanelRight,
   PanelRightClose,
   Plus,
+  RefreshCw,
   Settings2,
   Sparkles,
   Trash2,
@@ -32,18 +33,108 @@ import {
 import {
   ACTIVE_STATUSES,
   formatBytes,
+  toFallbackSnapshot,
   type ClientJob,
   type CloudDestination,
   type DeliveryMode,
   type HistoryItem,
 } from "@/lib/client-types";
+import { parseGoogleDriveUrl } from "@/lib/gdrive";
 import { groupArchiveSets, parseBulkLinks } from "@/lib/rar-utils";
 import type { FoundLink, ScanResult } from "@/lib/scan";
 import { ArchiveSetsCard, type ActiveSelection } from "./archive-sets-card";
+import { readSavedGDriveToken, type CloudFormMode } from "./cloud-dest-fields";
 import { ExecutionCard } from "./execution-card";
 import { PlanCard, type LaunchPayload } from "./plan-card";
 import { SandboxInspector, type InspectorTab } from "./sandbox-inspector";
 import { SettingsModal, type AgentDefaults } from "./settings-modal";
+
+const LOCAL_JOBS_KEY = "fetch_agent_jobs_v1";
+const MAX_CACHED_JOBS = 30;
+const MAX_CACHED_LOG_CHARS = 40_000;
+
+function readCachedJobs(): Record<string, ClientJob> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(LOCAL_JOBS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, ClientJob>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveCachedJob(job: ClientJob) {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readCachedJobs();
+    map[job.id] = {
+      ...job,
+      logs: job.logs.length > MAX_CACHED_LOG_CHARS ? job.logs.slice(-MAX_CACHED_LOG_CHARS) : job.logs,
+    };
+    const keys = Object.keys(map);
+    if (keys.length > MAX_CACHED_JOBS) {
+      keys
+        .sort((a, b) => (map[a].createdAt ?? "").localeCompare(map[b].createdAt ?? ""))
+        .slice(0, keys.length - MAX_CACHED_JOBS)
+        .forEach((k) => delete map[k]);
+    }
+    localStorage.setItem(LOCAL_JOBS_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore storage quota */
+  }
+}
+
+function removeCachedJob(id: string) {
+  if (typeof window === "undefined") return;
+  try {
+    const map = readCachedJobs();
+    if (map[id]) {
+      delete map[id];
+      localStorage.setItem(LOCAL_JOBS_KEY, JSON.stringify(map));
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function clientJobToHistoryItem(j: ClientJob): HistoryItem {
+  return {
+    id: j.id,
+    status: j.status,
+    sourceType: j.sourceType,
+    sourceLabel: j.sourceLabel,
+    resultName: j.resultName,
+    resultSize: j.resultSize,
+    cycleCount: j.cycleCount,
+    endlessMode: j.endlessMode,
+    deliveryMode: j.deliveryMode,
+    totalVolumes: j.progress?.totalVolumes ?? j.manifest?.entries.length ?? (j.sourceType === "rar" ? 0 : 1),
+    completedVolumes: j.progress?.completedVolumes ?? 0,
+    relayedVolumes: j.progress?.relayedVolumes ?? 0,
+    failedVolumes: j.progress?.failedVolumes ?? 0,
+    createdAt: j.createdAt,
+    updatedAt: j.updatedAt,
+  };
+}
+
+function mergeHistoryWithCache(serverItems: HistoryItem[]): HistoryItem[] {
+  const byId = new Map<string, HistoryItem>();
+  const cached = readCachedJobs();
+  for (const job of Object.values(cached)) {
+    byId.set(job.id, clientJobToHistoryItem(job));
+  }
+  for (const item of serverItems) {
+    const prev = byId.get(item.id);
+    if (!prev || (item.updatedAt ?? "") >= (prev.updatedAt ?? "")) {
+      byId.set(item.id, item);
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""))
+    .slice(0, 30);
+}
 
 type ChatMessage =
   | { id: string; role: "user"; text: string; collapsedSummary?: string; timestamp: string }
@@ -157,6 +248,7 @@ export function AgentWorkspace() {
   const [dragging, setDragging] = useState(false);
   const [selection, setSelection] = useState<ActiveSelection | null>(null);
   const [preferredDeliveryMode, setPreferredDeliveryMode] = useState<DeliveryMode>("sandbox");
+  const [preferredCloudMode, setPreferredCloudMode] = useState<CloudFormMode>("gdrive");
   const [planError, setPlanError] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
   const [expandedUserMsgs, setExpandedUserMsgs] = useState<Record<string, boolean>>({});
@@ -167,12 +259,26 @@ export function AgentWorkspace() {
   const [activeJob, setActiveJob] = useState<ClientJob | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [tickWarning, setTickWarning] = useState<string | null>(null);
+  const [syncingSandboxes, setSyncingSandboxes] = useState(false);
 
   const threadEndRef = useRef<HTMLDivElement>(null);
   const planRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const activeJobRef = useRef<ClientJob | null>(null);
+  const apiKeyRef = useRef<string>("");
+  const pollInFlightRef = useRef(false);
   const tickCounterRef = useRef(0);
+
+  useEffect(() => {
+    activeJobRef.current = activeJob;
+    if (activeJob) saveCachedJob(activeJob);
+  }, [activeJob]);
+
+  useEffect(() => {
+    apiKeyRef.current = apiKey;
+  }, [apiKey]);
 
   // Load saved session key & defaults after hydration
   useEffect(() => {
@@ -223,17 +329,19 @@ export function AgentWorkspace() {
       .catch(() => undefined);
   }, []);
 
-  // Load run history
+  // Load run history (merged with non-secret browser cache so runs survive Vercel cold starts!)
   const loadHistory = useCallback(async () => {
     try {
       const res = await fetch("/api/jobs", { cache: "no-store" });
       if (res.ok) {
         const data = (await res.json()) as { jobs: HistoryItem[] };
-        setHistory(data.jobs ?? []);
+        setHistory(mergeHistoryWithCache(data.jobs ?? []));
+        return;
       }
     } catch {
       /* ignore */
     }
+    setHistory(mergeHistoryWithCache([]));
   }, []);
 
   useEffect(() => {
@@ -241,60 +349,131 @@ export function AgentWorkspace() {
     fetch("/api/jobs", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { jobs?: HistoryItem[] } | null) => {
-        if (!cancelled && data?.jobs) setHistory(data.jobs);
+        if (!cancelled) setHistory(mergeHistoryWithCache(data?.jobs ?? []));
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!cancelled) setHistory(mergeHistoryWithCache([]));
+      });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  // Refresh active job (with automatic serverless heartbeat fallback!)
-  const refreshActiveJob = useCallback(async () => {
-    if (!activeJobId) return;
+  // Single-flight sandbox poller using refs (prevents infinite re-poll loops!).
+  // Automatically falls back to POST /api/jobs/[id]/tick with non-secret fallbackJob when
+  // Vercel routes to a cold/different Lambda instance or background follower is no longer tracked.
+  const refreshActiveJob = useCallback(async (forceDirectTick = false) => {
+    if (!activeJobId || pollInFlightRef.current) return;
+    pollInFlightRef.current = true;
     try {
-      const useTick =
-        activeJob &&
-        ACTIVE_STATUSES.includes(activeJob.status) &&
-        activeJob.serverTracked === false &&
-        Boolean(apiKey.trim()) &&
-        tickCounterRef.current % 2 === 0;
+      const cur = activeJobRef.current?.id === activeJobId
+        ? activeJobRef.current
+        : readCachedJobs()[activeJobId] ?? null;
+      const key = apiKeyRef.current.trim();
+      const canTick = Boolean(key && cur?.sandboxId && ACTIVE_STATUSES.includes(cur.status));
+      const useTickDirectly =
+        forceDirectTick ||
+        (canTick && cur?.serverTracked === false && tickCounterRef.current % 2 === 0);
       tickCounterRef.current++;
 
-      const res = useTick
-        ? await fetch(`/api/jobs/${activeJobId}/tick`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ apiKey }),
-            cache: "no-store",
-          })
-        : await fetch(`/api/jobs/${activeJobId}`, { cache: "no-store" });
+      const callTick = async () => {
+        const res = await fetch(`/api/jobs/${activeJobId}/tick`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            apiKey: key,
+            fallbackJob: cur ? toFallbackSnapshot(cur) : null,
+          }),
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          if (res.status === 404 && cur) {
+            setTickWarning("Waiting to reconnect to E2B sandbox…");
+          } else {
+            setTickWarning(errData.error ?? `Sync failed (HTTP ${res.status})`);
+          }
+          return;
+        }
+        const data = (await res.json()) as { job: ClientJob; tickWarning?: string };
+        setTickWarning(data.tickWarning ?? null);
+        setActiveJob(data.job);
+        saveCachedJob(data.job);
+      };
 
+      if (useTickDirectly && canTick) {
+        await callTick();
+        return;
+      }
+
+      const res = await fetch(`/api/jobs/${activeJobId}`, { cache: "no-store" });
       if (res.ok) {
         const data = (await res.json()) as { job: ClientJob };
-        setActiveJob(data.job);
+        // If server returned a fresher record (or ours wasn't set), update state cleanly
+        setActiveJob((prev) => {
+          if (
+            prev &&
+            prev.id === data.job.id &&
+            prev.sandboxId &&
+            !data.job.sandboxId
+          ) {
+            return { ...data.job, sandboxId: prev.sandboxId };
+          }
+          return data.job;
+        });
+        setTickWarning(null);
+        // If server isn't actively tracking this job and we just loaded it, immediately sync via E2B
+        if (
+          data.job.serverTracked === false &&
+          ACTIVE_STATUSES.includes(data.job.status) &&
+          data.job.sandboxId &&
+          key &&
+          forceDirectTick
+        ) {
+          await callTick();
+        }
+        return;
+      }
+
+      // 404 on GET happens on stateless serverless deployments (Vercel without Postgres)
+      // when routed to a fresh container — seamlessly rehydrate & tick straight against E2B!
+      if (res.status === 404 && cur) {
+        if (cur.sandboxId && key) {
+          await callTick();
+        } else {
+          setActiveJob((prev) => prev ?? cur);
+          if (ACTIVE_STATUSES.includes(cur.status) && !key) {
+            setTickWarning("Add your E2B API key in Settings to sync live sandbox status.");
+          }
+        }
+      } else if (!res.ok) {
+        setTickWarning(`Could not reach job API (HTTP ${res.status}). Retrying…`);
       }
     } catch {
-      /* ignore transient */
+      setTickWarning("Temporary network hiccup while syncing sandbox. Retrying…");
+    } finally {
+      pollInFlightRef.current = false;
     }
-  }, [activeJobId, activeJob, apiKey]);
+  }, [activeJobId]);
 
   const activeStatus = activeJob?.status;
   const shouldPoll = Boolean(activeJobId && (!activeStatus || ACTIVE_STATUSES.includes(activeStatus)));
 
   useEffect(() => {
-    if (!shouldPoll) return;
-    const immediate = window.setTimeout(() => {
-      void refreshActiveJob();
-    }, 0);
-    const t = window.setInterval(() => {
-      void refreshActiveJob();
-    }, 2500);
+    if (!shouldPoll || !activeJobId) return;
+    // Only do an immediate fetch if we don't already have the job hydrated
+    const delay = activeJobRef.current?.id === activeJobId ? 3000 : 100;
+    const kick = window.setTimeout(() => {
+      void refreshActiveJob(false);
+    }, delay);
+    const interval = window.setInterval(() => {
+      void refreshActiveJob(false);
+    }, 3500);
     return () => {
-      window.clearTimeout(immediate);
-      window.clearInterval(t);
+      window.clearTimeout(kick);
+      window.clearInterval(interval);
     };
-  }, [shouldPoll, refreshActiveJob]);
+  }, [activeJobId, shouldPoll, refreshActiveJob]);
 
   useEffect(() => {
     if (!activeStatus || ACTIVE_STATUSES.includes(activeStatus)) return;
@@ -302,9 +481,11 @@ export function AgentWorkspace() {
     fetch("/api/jobs", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { jobs?: HistoryItem[] } | null) => {
-        if (!cancelled && data?.jobs) setHistory(data.jobs);
+        if (!cancelled) setHistory(mergeHistoryWithCache(data?.jobs ?? []));
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!cancelled) setHistory(mergeHistoryWithCache([]));
+      });
     return () => {
       cancelled = true;
     };
@@ -318,7 +499,9 @@ export function AgentWorkspace() {
     setActiveJob(null);
     setPlanError(null);
     setActionError(null);
+    setTickWarning(null);
     setPreferredDeliveryMode("sandbox");
+    setPreferredCloudMode("gdrive");
     setSidebarOpen(false);
     setTimeout(() => textareaRef.current?.focus(), 60);
   }, []);
@@ -354,14 +537,16 @@ export function AgentWorkspace() {
     [scrollToBottom],
   );
 
-  // Select a historical run from sidebar
+  // Select a historical run from sidebar (with instant local cache fallback + E2B tick!)
   const openHistoryJob = useCallback(async (item: HistoryItem) => {
     setSidebarOpen(false);
     setSelection(null);
     setPlanError(null);
     setActionError(null);
+    setTickWarning(null);
+    const cached = readCachedJobs()[item.id] ?? null;
     setActiveJobId(item.id);
-    setActiveJob(null);
+    setActiveJob(cached);
     setMessages([
       {
         id: uid(),
@@ -381,24 +566,130 @@ export function AgentWorkspace() {
     setInspectorOpen(true);
     try {
       const res = await fetch(`/api/jobs/${item.id}`, { cache: "no-store" });
-      if (res.ok) setActiveJob(((await res.json()) as { job: ClientJob }).job);
+      if (res.ok) {
+        const loaded = ((await res.json()) as { job: ClientJob }).job;
+        setActiveJob(loaded);
+        saveCachedJob(loaded);
+      } else if (res.status === 404 && cached?.sandboxId && apiKeyRef.current.trim()) {
+        const tickRes = await fetch(`/api/jobs/${item.id}/tick`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            apiKey: apiKeyRef.current.trim(),
+            fallbackJob: toFallbackSnapshot(cached),
+          }),
+          cache: "no-store",
+        });
+        if (tickRes.ok) {
+          const data = (await tickRes.json()) as { job: ClientJob; tickWarning?: string };
+          setActiveJob(data.job);
+          saveCachedJob(data.job);
+          setTickWarning(data.tickWarning ?? null);
+        }
+      }
     } catch {
-      /* ignore */
+      /* cached view already displayed */
     }
   }, []);
 
+  // Reattach to any live or paused E2B sandbox by ID (even across devices/cold starts!)
+  const attachSandbox = useCallback(
+    async (sandboxId: string) => {
+      const key = apiKeyRef.current.trim();
+      if (!key) {
+        setSettingsOpen(true);
+        throw new Error("Enter your E2B API key first.");
+      }
+      const res = await fetch("/api/sandboxes", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ apiKey: key, attachSandboxId: sandboxId.trim() }),
+      });
+      const data = (await res.json()) as { job?: ClientJob; error?: string };
+      if (!res.ok || !data.job) {
+        throw new Error(data.error ?? "Could not attach to that E2B sandbox.");
+      }
+      saveCachedJob(data.job);
+      setSelection(null);
+      setPlanError(null);
+      setActionError(null);
+      setTickWarning(null);
+      setActiveJob(data.job);
+      setActiveJobId(data.job.id);
+      setInspectorOpen(true);
+      setInspectorTab("terminal");
+      setMessages([
+        {
+          id: uid(),
+          role: "assistant",
+          kind: "text",
+          body: `Reconnected directly to E2B sandbox \`${data.job.sandboxId}\` (**${data.job.sourceLabel}** · ${data.job.status}).`,
+          timestamp: nowIso(),
+        },
+        {
+          id: uid(),
+          role: "assistant",
+          kind: "execution",
+          jobId: data.job.id,
+          timestamp: nowIso(),
+        },
+      ]);
+      void loadHistory();
+    },
+    [loadHistory],
+  );
+
+  const syncLiveSandboxes = useCallback(async () => {
+    const key = apiKeyRef.current.trim();
+    if (!key) {
+      setSettingsOpen(true);
+      return;
+    }
+    setSyncingSandboxes(true);
+    try {
+      const res = await fetch("/api/sandboxes", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ apiKey: key }),
+      });
+      const data = (await res.json()) as {
+        sandboxes?: { sandboxId: string; state: string; label: string; jobId: string | null }[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setActionError(data.error ?? "Could not list E2B sandboxes.");
+        return;
+      }
+      const list = data.sandboxes ?? [];
+      if (list.length === 0) {
+        pushMessage({
+          id: uid(),
+          role: "assistant",
+          kind: "text",
+          body: "Checked your E2B account — no running or paused `fetch-agent` sandboxes were found right now.",
+          timestamp: nowIso(),
+        });
+      } else if (list.length === 1) {
+        await attachSandbox(list[0].sandboxId);
+      } else {
+        setSettingsOpen(true);
+      }
+    } finally {
+      setSyncingSandboxes(false);
+    }
+  }, [attachSandbox, pushMessage]);
+
   const deleteHistoryJob = useCallback(
     async (id: string) => {
+      removeCachedJob(id);
+      setHistory((h) => h.filter((x) => x.id !== id));
+      if (activeJobId === id) {
+        startNewTask();
+      }
       try {
-        const res = await fetch(`/api/jobs/${id}`, { method: "DELETE" });
-        if (res.ok) {
-          setHistory((h) => h.filter((x) => x.id !== id));
-          if (activeJobId === id) {
-            startNewTask();
-          }
-        }
+        await fetch(`/api/jobs/${id}`, { method: "DELETE" });
       } catch {
-        /* ignore */
+        /* already removed locally */
       }
     },
     [activeJobId, startNewTask],
@@ -686,7 +977,12 @@ export function AgentWorkspace() {
     [messages, activeJobId, pushMessage],
   );
 
-  // Sandbox control handlers
+  // Sandbox control handlers (all attach non-secret fallbackJob for stateless serverless safety!)
+  const getFallback = useCallback(() => {
+    const cur = activeJobRef.current;
+    return cur ? toFallbackSnapshot(cur) : null;
+  }, []);
+
   const handlePause = useCallback(async () => {
     if (!activeJobId) return;
     setBusyAction("pause");
@@ -695,18 +991,23 @@ export function AgentWorkspace() {
       const res = await fetch(`/api/jobs/${activeJobId}/pause`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ apiKey }),
+        body: JSON.stringify({ apiKey, fallbackJob: getFallback() }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as { job?: ClientJob; error?: string };
       if (!res.ok) setActionError(data.error ?? "Failed to pause sandbox.");
-      else await refreshActiveJob();
+      else if (data.job) {
+        setActiveJob(data.job);
+        saveCachedJob(data.job);
+      } else {
+        await refreshActiveJob(true);
+      }
     } catch {
       setActionError("Network error while pausing sandbox.");
     } finally {
       setBusyAction(null);
       void loadHistory();
     }
-  }, [activeJobId, apiKey, refreshActiveJob, loadHistory]);
+  }, [activeJobId, apiKey, getFallback, refreshActiveJob, loadHistory]);
 
   const handleResume = useCallback(
     async (opts?: {
@@ -721,6 +1022,7 @@ export function AgentWorkspace() {
       }
       setBusyAction("resume");
       setActionError(null);
+      setTickWarning(null);
       try {
         const res = await fetch(`/api/jobs/${activeJobId}/resume`, {
           method: "POST",
@@ -728,15 +1030,20 @@ export function AgentWorkspace() {
           body: JSON.stringify({
             apiKey,
             password: opts?.password ?? "",
+            gdriveToken: readSavedGDriveToken(),
             relayDest: opts?.relayDest,
             urlOverrides: opts?.urlOverrides,
+            fallbackJob: getFallback(),
           }),
         });
-        const data = (await res.json()) as { error?: string };
+        const data = (await res.json()) as { job?: ClientJob; error?: string };
         if (!res.ok) setActionError(data.error ?? "Could not resume sandbox.");
-        else {
+        else if (data.job) {
+          setActiveJob(data.job);
+          saveCachedJob(data.job);
+        } else {
           setActiveJob((j) => (j ? { ...j, status: "running", error: null } : j));
-          await refreshActiveJob();
+          await refreshActiveJob(true);
         }
       } catch {
         setActionError("Network error while resuming sandbox.");
@@ -744,7 +1051,7 @@ export function AgentWorkspace() {
         setBusyAction(null);
       }
     },
-    [activeJobId, apiKey, refreshActiveJob],
+    [activeJobId, apiKey, getFallback, refreshActiveJob],
   );
 
   const handleHandoff = useCallback(
@@ -756,6 +1063,7 @@ export function AgentWorkspace() {
       }
       setBusyAction("handoff");
       setActionError(null);
+      setTickWarning(null);
       try {
         const res = await fetch(`/api/jobs/${activeJobId}/handoff`, {
           method: "POST",
@@ -763,14 +1071,19 @@ export function AgentWorkspace() {
           body: JSON.stringify({
             apiKey,
             password: opts?.password ?? "",
+            gdriveToken: readSavedGDriveToken(),
             relayDest: opts?.relayDest,
+            fallbackJob: getFallback(),
           }),
         });
-        const data = (await res.json()) as { error?: string };
+        const data = (await res.json()) as { job?: ClientJob; error?: string };
         if (!res.ok) setActionError(data.error ?? "Could not hand off job.");
-        else {
+        else if (data.job) {
+          setActiveJob(data.job);
+          saveCachedJob(data.job);
+        } else {
           setActiveJob((j) => (j ? { ...j, status: "running", error: null } : j));
-          await refreshActiveJob();
+          await refreshActiveJob(true);
         }
       } catch {
         setActionError("Network error during handoff.");
@@ -778,41 +1091,54 @@ export function AgentWorkspace() {
         setBusyAction(null);
       }
     },
-    [activeJobId, apiKey, refreshActiveJob],
+    [activeJobId, apiKey, getFallback, refreshActiveJob],
   );
 
   const handleStop = useCallback(async () => {
     if (!activeJobId) return;
     setBusyAction("stop");
     setActionError(null);
+    setTickWarning(null);
     try {
-      await fetch(`/api/jobs/${activeJobId}/stop`, {
+      const res = await fetch(`/api/jobs/${activeJobId}/stop`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ apiKey }),
+        body: JSON.stringify({ apiKey, fallbackJob: getFallback() }),
       });
-      await refreshActiveJob();
+      const data = (await res.json().catch(() => ({}))) as { job?: ClientJob };
+      if (data.job) {
+        setActiveJob(data.job);
+        saveCachedJob(data.job);
+      } else {
+        await refreshActiveJob(false);
+      }
       void loadHistory();
     } finally {
       setBusyAction(null);
     }
-  }, [activeJobId, apiKey, refreshActiveJob, loadHistory]);
+  }, [activeJobId, apiKey, getFallback, refreshActiveJob, loadHistory]);
 
   const handleUpload = useCallback(
     async (dest: CloudDestination) => {
       if (!activeJobId) return;
       setBusyAction("upload");
       setActionError(null);
+      setTickWarning(null);
       try {
         const res = await fetch(`/api/jobs/${activeJobId}/upload`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ apiKey, ...dest }),
+          body: JSON.stringify({ apiKey, ...dest, fallbackJob: getFallback() }),
         });
-        const data = (await res.json()) as { error?: string };
+        const data = (await res.json()) as { job?: ClientJob; error?: string };
         if (!res.ok) setActionError(data.error ?? "Could not start cloud upload.");
         else {
-          setActiveJob((j) => (j ? { ...j, status: "uploading", error: null } : j));
+          if (data.job) {
+            setActiveJob(data.job);
+            saveCachedJob(data.job);
+          } else {
+            setActiveJob((j) => (j ? { ...j, status: "uploading", error: null } : j));
+          }
           setInspectorOpen(true);
           setInspectorTab("terminal");
         }
@@ -822,14 +1148,15 @@ export function AgentWorkspace() {
         setBusyAction(null);
       }
     },
-    [activeJobId, apiKey],
+    [activeJobId, apiKey, getFallback],
   );
 
-  // Launch a new sandbox task from PlanCard
+  // Launch a new sandbox task from PlanCard (server returns hydrated ClientJob WITH sandboxId!)
   const handleLaunch = useCallback(
     async (payload: LaunchPayload) => {
       setPlanError(null);
       setActionError(null);
+      setTickWarning(null);
       if (!apiKey.trim()) {
         setSettingsOpen(true);
         return;
@@ -849,6 +1176,7 @@ export function AgentWorkspace() {
             client: payload.client,
             password: payload.password,
             customHeaders: payload.customHeaders,
+            gdriveToken: payload.gdriveToken || readSavedGDriveToken(),
             endlessMode: payload.endlessMode,
             windowMinutes: payload.windowMinutes,
             concurrency: payload.concurrency,
@@ -860,13 +1188,18 @@ export function AgentWorkspace() {
             volumeName: payload.volumeName,
           }),
         });
-        const data = (await res.json()) as { id?: string; error?: string };
+        const data = (await res.json()) as { id?: string; job?: ClientJob; error?: string };
         if (!res.ok || !data.id) {
           setPlanError(data.error ?? "Could not launch sandbox job.");
           return;
         }
         setSelection(null);
-        setActiveJob(null);
+        if (data.job) {
+          saveCachedJob(data.job);
+          setActiveJob(data.job);
+        } else {
+          setActiveJob(null);
+        }
         setActiveJobId(data.id);
         setInspectorOpen(true);
         setInspectorTab("terminal");
@@ -879,7 +1212,7 @@ export function AgentWorkspace() {
         });
         void loadHistory();
       } catch {
-        setPlanError("Network error while creating sandbox job.");
+        setPlanError("Network error while provisioning E2B sandbox. Check your connection and try again.");
       } finally {
         setLaunching(false);
       }
@@ -949,8 +1282,9 @@ export function AgentWorkspace() {
           title: "Available commands & inputs",
           body: "Paste any download page URL, magnet URI, `.torrent` URL, or up to **2,000** multi-part `.rar` / `.r00` / `.7z.001` links directly (or drop a `.txt` list anywhere on this window).",
           bullets: [
-            "/scan <url> — scan a single page for archives, magnets, and .torrent files",
+            "/scan <url> — scan a page or shared Google Drive folder for links",
             "/deep <url> — crawl up to 24 linked pages on the same host",
+            "/attach <sandboxId> — reconnect directly to an existing E2B sandbox",
             "/pause — snapshot the active sandbox now ($0/hr compute billing while paused)",
             "/resume — wake a paused sandbox snapshot with a fresh runtime window",
             "/status — report active job progress, cycle count, and disk headroom",
@@ -1063,7 +1397,23 @@ export function AgentWorkspace() {
         return;
       }
 
-      // Check for explicit /deep or /scan
+      // Check for explicit /attach, /deep, or /scan
+      const attachCmd = text.match(/^\/attach\s+(\S+)/i);
+      if (attachCmd) {
+        try {
+          await attachSandbox(attachCmd[1]);
+        } catch (e) {
+          pushMessage({
+            id: uid(),
+            role: "assistant",
+            kind: "text",
+            title: "Could not attach to sandbox",
+            body: e instanceof Error ? e.message : "Failed to reconnect to that E2B sandbox.",
+            timestamp: nowIso(),
+          });
+        }
+        return;
+      }
       const deepCmd = text.match(/^\/deep\s+(\S+)/i);
       if (deepCmd) {
         await runScan(deepCmd[1], true);
@@ -1079,8 +1429,26 @@ export function AgentWorkspace() {
       const parsed = parseBulkLinks(text);
       const totalDirect = parsed.rars.length + parsed.magnets.length + parsed.torrents.length;
 
+      // Single pasted Google Drive folder URL -> run scanSite first to enumerate files inside (falls back to whole folder)
+      if (
+        parsed.rars.length === 1 &&
+        parsed.magnets.length === 0 &&
+        parsed.torrents.length === 0 &&
+        parsed.pages.length === 0
+      ) {
+        const gdRef = parseGoogleDriveUrl(parsed.rars[0].url);
+        if (gdRef?.kind === "folder") {
+          await runScan(parsed.rars[0].url, false);
+          return;
+        }
+      }
+
       if (totalDirect > 0) {
-        const wantsRelay = /\b(relay|r2|s3|b2|drive|100\s*gb|cloud)\b/i.test(text);
+        const wantsGDriveDest = /\b(to\s+(?:google\s*)?drive|to\s+gdrive|upload\s+to\s+drive|relay.*drive)\b/i.test(text);
+        const wantsS3Dest = /\b(r2|s3|b2|backblaze|cloudflare)\b/i.test(text);
+        const wantsRelay = wantsGDriveDest || wantsS3Dest || /\b(relay|100\s*gb|cloud)\b/i.test(text);
+        if (wantsS3Dest && !wantsGDriveDest) setPreferredCloudMode("s3");
+        else setPreferredCloudMode("gdrive");
         ingestBulkText(text, {
           isSample: opts.isSample,
           deliveryHint: wantsRelay ? "relay" : undefined,
@@ -1155,6 +1523,7 @@ export function AgentWorkspace() {
     [
       activeJob,
       activeJobId,
+      attachSandbox,
       deepScan,
       handlePause,
       handleResume,
@@ -1296,9 +1665,21 @@ export function AgentWorkspace() {
         </div>
 
         <div className="min-h-0 flex-1 overflow-auto px-2.5 pb-3">
-          <p className="px-2 pb-1.5 pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            Recent runs
-          </p>
+          <div className="flex items-center justify-between px-2 pb-1.5 pt-1">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              Recent runs
+            </p>
+            <button
+              type="button"
+              onClick={() => void syncLiveSandboxes()}
+              disabled={syncingSandboxes}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-500 transition hover:bg-white/[0.06] hover:text-emerald-300 disabled:opacity-40"
+              title="Discover & reconnect to running or paused E2B sandboxes"
+            >
+              <RefreshCw className={`h-2.5 w-2.5 ${syncingSandboxes ? "animate-spin" : ""}`} />
+              Sync E2B
+            </button>
+          </div>
           {history.length === 0 ? (
             <p className="px-2 py-4 text-[11px] leading-relaxed text-zinc-600">
               Your sandbox runs will appear here with volume progress &amp; pause/resume checkpoints.
@@ -1444,8 +1825,8 @@ export function AgentWorkspace() {
                   What should I fetch?
                 </h2>
                 <p className="max-w-xl text-sm leading-relaxed text-zinc-400">
-                  Scan a download page, drop a <code className="font-mono text-zinc-300">.txt</code> manifest, or paste up to{" "}
-                  <span className="text-zinc-200">2,000 multi-part .rar / .7z files</span> or magnets. Runs inside your own E2B sandbox with automatic pause/resume past the 1-hour limit.
+                  Scan a download page, paste direct <span className="text-zinc-200">Google Drive files or folders</span>, drop a <code className="font-mono text-zinc-300">.txt</code> manifest, or paste up to{" "}
+                  <span className="text-zinc-200">2,000 multi-part .rar / .7z files</span> or magnets. Runs inside your own E2B sandbox with automatic pause/resume past the 1-hour limit and direct Google Drive / S3 delivery.
                 </p>
               </div>
 
@@ -1658,8 +2039,10 @@ export function AgentWorkspace() {
                             onHandoff={(o) => void handleHandoff(o)}
                             onStop={() => void handleStop()}
                             onUpload={(dest) => void handleUpload(dest)}
+                            onRefresh={() => void refreshActiveJob(true)}
                             busyAction={busyAction}
                             actionError={actionError}
+                            tickWarning={tickWarning}
                           />
                         ) : (
                           <div className="flex items-center gap-2.5 rounded-2xl border border-white/[0.08] bg-[#121216] px-4 py-4 text-xs text-zinc-400">
@@ -1690,6 +2073,7 @@ export function AgentWorkspace() {
                       defaultWindow={defaults.windowMinutes}
                       defaultConcurrency={defaults.concurrency}
                       defaultDeliveryMode={preferredDeliveryMode}
+                      defaultCloudMode={preferredCloudMode}
                       onLaunch={(p) => void handleLaunch(p)}
                       launching={launching}
                       error={planError}
@@ -1713,7 +2097,7 @@ export function AgentWorkspace() {
                 value={composer}
                 onChange={(e) => setComposer(e.target.value)}
                 onKeyDown={onComposerKeyDown}
-                placeholder="Paste a webpage URL, magnet link, or 1–2,000 .rar URLs… (or /help)"
+                placeholder="Paste a Google Drive link, webpage URL, magnet, or 1–2,000 .rar URLs… (or /help)"
                 aria-label="Agent prompt or download links"
                 className="block max-h-40 w-full resize-none bg-transparent px-4 pb-2 pt-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
               />
@@ -1799,6 +2183,7 @@ export function AgentWorkspace() {
         defaults={defaults}
         setDefaults={setDefaults}
         storageBackend={storageBackend}
+        onAttachSandbox={attachSandbox}
       />
     </div>
   );

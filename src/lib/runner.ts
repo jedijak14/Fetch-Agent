@@ -24,6 +24,11 @@ import {
   type SourceType,
   type TorrentClient,
 } from "./client-types";
+import {
+  buildGDriveRcloneConfig,
+  normalizeGoogleDriveToken,
+  parseGoogleDriveFolderInput,
+} from "./gdrive";
 import { PIPELINE_SCRIPT } from "./pipeline-script";
 import {
   buildManifestEntries,
@@ -42,6 +47,7 @@ export type JobInput = {
   client: TorrentClient;
   password: string;
   customHeaders: string;
+  gdriveToken?: string;
   pageUrl: string;
   label: string;
   endlessMode: boolean;
@@ -59,6 +65,7 @@ export type JobInput = {
 export type ResumeOptions = {
   password?: string;
   customHeaders?: string;
+  gdriveToken?: string;
   urlOverrides?: Record<string, string>;
   relayDest?: CloudDestination | null;
   retryFailedOnly?: boolean;
@@ -75,6 +82,7 @@ type RegistryEntry = {
   workDir: string;
   runtimeEnvs: Record<string, string>;
   relayRcloneConf?: string;
+  relaySaJson?: string;
 };
 
 const g = globalThis as typeof globalThis & { __jobRegistry?: Map<string, RegistryEntry> };
@@ -118,6 +126,10 @@ export function describeDestination(dest: CloudDestination): string {
       return "HTTP PUT";
     }
   }
+  if (dest.mode === "gdrive") {
+    const f = parseGoogleDriveFolderInput(dest.folder);
+    return `Google Drive (${f.label})`;
+  }
   if (dest.mode === "s3") {
     const key = dest.key.trim().replace(/^\/+|\/+$/g, "");
     return key ? `s3://${dest.bucket}/${key}` : `s3://${dest.bucket}`;
@@ -128,8 +140,24 @@ export function describeDestination(dest: CloudDestination): string {
 function buildRelayConfig(
   dest: CloudDestination | null | undefined,
   fallbackPrefix: string,
-): { envs: Record<string, string>; rcloneConf?: string; label: string | null } {
+  workDir: string,
+): { envs: Record<string, string>; rcloneConf?: string; saJson?: string; label: string | null } {
   if (!dest) return { envs: {}, label: null };
+  if (dest.mode === "gdrive") {
+    const gd = buildGDriveRcloneConfig(dest, `${workDir}/secrets/gdrive-sa.json`, fallbackPrefix, {
+      clientId: process.env.GOOGLE_CLIENT_ID,
+      clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+    });
+    return {
+      envs: {
+        RELAY_MODE: "gdrive",
+        RELAY_TARGET: gd.target,
+      },
+      rcloneConf: gd.rcloneConf,
+      saJson: gd.saJson,
+      label: gd.label,
+    };
+  }
   if (dest.mode === "s3") {
     const prefix = (dest.key.trim() || fallbackPrefix).replace(/^\/+|\/+$/g, "");
     const envs: Record<string, string> = {
@@ -160,6 +188,19 @@ function buildRelayConfig(
     };
   }
   return { envs: {}, label: null };
+}
+
+function extractBareGDriveToken(raw: string | undefined, dest?: CloudDestination | null): string {
+  const fromRaw = raw?.trim();
+  if (fromRaw) {
+    const parsed = normalizeGoogleDriveToken(fromRaw);
+    if (parsed.ok && parsed.bareAccessToken) return parsed.bareAccessToken;
+  }
+  if (dest?.mode === "gdrive" && dest.authMode === "oauth" && dest.token.trim()) {
+    const parsed = normalizeGoogleDriveToken(dest.token);
+    if (parsed.ok && parsed.bareAccessToken) return parsed.bareAccessToken;
+  }
+  return "";
 }
 
 function computeWindowConfig(endlessMode: boolean, requestedMinutes: number, customRotate?: number) {
@@ -201,61 +242,89 @@ async function sh(
 async function createPersistentSandbox(
   id: string,
   apiKey: string,
-  windowMs: number,
+  requestedWindowMs: number,
   endlessMode: boolean,
   volumeName: string,
-): Promise<{ sandbox: Sandbox; persistenceEnabled: boolean }> {
+  label: string,
+): Promise<{ sandbox: Sandbox; persistenceEnabled: boolean; effectiveWindowMs: number }> {
   const volumeMounts = volumeName.trim()
     ? { "/mnt/fetch-vol": volumeName.trim() }
     : undefined;
-  const baseOpts = {
+  let effectiveWindowMs = requestedWindowMs;
+  const makeOpts = (timeoutMs: number) => ({
     apiKey,
-    timeoutMs: windowMs,
+    timeoutMs,
     volumeMounts,
-    metadata: { app: "fetch-agent", job: id },
+    metadata: {
+      app: "fetch-agent",
+      job: id,
+      label: label.replace(/[\r\n\t]/g, " ").slice(0, 120),
+    },
+  });
+
+  const attemptCreate = async (timeoutMs: number) => {
+    const baseOpts = makeOpts(timeoutMs);
+    if (!endlessMode) {
+      const sandbox = await Sandbox.create(baseOpts);
+      return { sandbox, persistenceEnabled: false, effectiveWindowMs: timeoutMs };
+    }
+
+    // Primary: native E2B auto-pause + auto-resume + 7-day paused retention ($0 compute while paused)
+    try {
+      const sandbox = await Sandbox.create({
+        ...baseOpts,
+        lifecycle: {
+          onTimeout: "pause",
+          autoResume: true,
+          pausedRetentionMs: PAUSED_RETENTION_MS,
+        },
+      });
+      return { sandbox, persistenceEnabled: true, effectiveWindowMs: timeoutMs };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/401|unauthor|invalid api key|429|rate limit|quota/i.test(msg)) throw e;
+      if (/exceed|max.*timeout|3600/i.test(msg) && timeoutMs > 58 * 60_000) throw e;
+      if (!(e instanceof InvalidArgumentError) && !/lifecycle|retention|pause|timeout/i.test(msg)) {
+        throw e;
+      }
+    }
+
+    // Secondary: lifecycle without explicit pausedRetentionMs
+    try {
+      const sandbox = await Sandbox.create({
+        ...baseOpts,
+        lifecycle: {
+          onTimeout: "pause",
+          autoResume: true,
+        },
+      });
+      return { sandbox, persistenceEnabled: true, effectiveWindowMs: timeoutMs };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/401|unauthor|invalid api key|429|rate limit|quota/i.test(msg)) throw e;
+      if (/exceed|max.*timeout|3600/i.test(msg) && timeoutMs > 58 * 60_000) throw e;
+      // Fallback: standard sandbox; runner will still call sandbox.pause() proactively before 1h!
+      const sandbox = await Sandbox.create(baseOpts);
+      await appendJobLogs(id, [
+        "NOTE: Created sandbox without lifecycle hook; proactive pause/resume cycling remains active.",
+      ]);
+      return { sandbox, persistenceEnabled: false, effectiveWindowMs: timeoutMs };
+    }
   };
 
-  if (!endlessMode) {
-    const sandbox = await Sandbox.create(baseOpts);
-    return { sandbox, persistenceEnabled: false };
-  }
-
-  // Primary: native E2B auto-pause + auto-resume + 7-day paused retention ($0 compute while paused)
   try {
-    const sandbox = await Sandbox.create({
-      ...baseOpts,
-      lifecycle: {
-        onTimeout: "pause",
-        autoResume: true,
-        pausedRetentionMs: PAUSED_RETENTION_MS,
-      },
-    });
-    return { sandbox, persistenceEnabled: true };
+    return await attemptCreate(effectiveWindowMs);
   } catch (e) {
-    if (!(e instanceof InvalidArgumentError)) {
-      // If template/plan specifically complains about lifecycle, still try without pausedRetentionMs
-      const msg = e instanceof Error ? e.message : String(e);
-      if (!/lifecycle|retention|pause|timeout/i.test(msg)) throw e;
+    const msg = e instanceof Error ? e.message : String(e);
+    // If user chose >60m on an E2B Hobby account, clamp gracefully to 58m instead of failing!
+    if (effectiveWindowMs > 58 * 60_000 && /timeout|3600|hobby|exceed|maximum/i.test(msg)) {
+      effectiveWindowMs = 58 * 60_000;
+      await appendJobLogs(id, [
+        "NOTE: E2B account limits single windows to 60m (Hobby plan). Automatically clamped to 58m with Endless Mode cycling.",
+      ]);
+      return await attemptCreate(effectiveWindowMs);
     }
-  }
-
-  // Secondary: lifecycle without explicit pausedRetentionMs
-  try {
-    const sandbox = await Sandbox.create({
-      ...baseOpts,
-      lifecycle: {
-        onTimeout: "pause",
-        autoResume: true,
-      },
-    });
-    return { sandbox, persistenceEnabled: true };
-  } catch {
-    // Fallback: standard sandbox; runner will still call sandbox.pause() proactively before 1h!
-    const sandbox = await Sandbox.create(baseOpts);
-    await appendJobLogs(id, [
-      "NOTE: Server created sandbox without lifecycle hook; proactive pause/resume cycling remains active.",
-    ]);
-    return { sandbox, persistenceEnabled: false };
+    throw e;
   }
 }
 
@@ -349,6 +418,10 @@ async function readTelemetry(
   return base;
 }
 
+function aliveCheckCmd(pidFile: string, procPattern: string): string {
+  return `(p=$(cat "${pidFile}" 2>/dev/null || true); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo alive; elif pgrep -f "${procPattern}" >/dev/null 2>&1; then echo alive; else echo dead; fi)`;
+}
+
 async function launchPipelineScript(
   sandbox: Sandbox,
   home: string,
@@ -356,7 +429,13 @@ async function launchPipelineScript(
   envs: Record<string, string>,
   resume: boolean,
   relayRcloneConf?: string,
+  relaySaJson?: string,
 ) {
+  if (relaySaJson) {
+    await sh(sandbox, `mkdir -p "${workDir}/secrets"`);
+    await sandbox.files.write(`${workDir}/secrets/gdrive-sa.json`, relaySaJson);
+    await sh(sandbox, `chmod 600 "${workDir}/secrets/gdrive-sa.json"`);
+  }
   if (relayRcloneConf) {
     await sh(sandbox, `mkdir -p "${home}/.config/rclone"`);
     await sandbox.files.write(`${home}/.config/rclone/rclone.conf`, relayRcloneConf);
@@ -371,7 +450,7 @@ async function launchPipelineScript(
   const redirect = resume ? ">>" : ">";
   await sh(
     sandbox,
-    `rm -f "${workDir}/state/pause_requested"; setsid nohup bash "${home}/run.sh" ${redirect} "${home}/run.log" 2>&1 < /dev/null &`,
+    `rm -f "${workDir}/state/pause_requested"; mkdir -p "${workDir}/state"; setsid nohup bash "${home}/run.sh" ${redirect} "${home}/run.log" 2>&1 < /dev/null & disown 2>/dev/null || true`,
     { envs: fullEnvs },
   );
 }
@@ -473,7 +552,7 @@ async function rotateSandboxCycle(
   if (mode === "pipeline") {
     const aliveCheck = await sh(
       resumed,
-      `(pgrep -f "${procPattern}" >/dev/null && echo alive || echo dead); cat "${entry.workDir}/status" 2>/dev/null || echo none`,
+      `${aliveCheckCmd(`${entry.workDir}/state/worker.pid`, procPattern)}; cat "${entry.workDir}/status" 2>/dev/null || echo none`,
       { timeoutMs: 15_000 },
     );
     const [aliveLine, stLine] = aliveCheck.stdout.split("\n").map((s) => s.trim());
@@ -493,6 +572,7 @@ async function rotateSandboxCycle(
         entry.runtimeEnvs,
         true,
         entry.relayRcloneConf,
+        entry.relaySaJson,
       );
     } else {
       await sh(resumed, `rm -f "${entry.workDir}/state/pause_requested"`).catch(() => undefined);
@@ -559,9 +639,11 @@ async function follow(
     }
 
     try {
+      const pidFile =
+        o.mode === "upload" ? `${entry.workDir}/state/upload.pid` : `${entry.workDir}/state/worker.pid`;
       const r = await sh(
         sandbox,
-        `cat "${o.statusFile}" 2>/dev/null || echo none; (pgrep -f "${o.procPattern}" >/dev/null && echo alive || echo dead); tail -n +${entry.logOffset + 1} "${o.logFile}" 2>/dev/null | head -n 400`,
+        `cat "${o.statusFile}" 2>/dev/null || echo none; ${aliveCheckCmd(pidFile, o.procPattern)}; tail -n +${entry.logOffset + 1} "${o.logFile}" 2>/dev/null | head -n 400`,
         { timeoutMs: 25_000 },
       );
       errors = 0;
@@ -602,6 +684,7 @@ async function follow(
           entry.runtimeEnvs,
           true,
           entry.relayRcloneConf,
+          entry.relaySaJson,
         );
         dead = 0;
         continue;
@@ -662,6 +745,7 @@ async function follow(
               entry.runtimeEnvs,
               true,
               entry.relayRcloneConf,
+              entry.relaySaJson,
             );
           }
           errors = 0;
@@ -773,8 +857,18 @@ async function finalizeOutcome(
 }
 
 // ---------------------------------------------------------------- Main pipeline start
-export async function runJob(id: string, apiKey: string, input: JobInput) {
-  const { windowMinutes, rotateAtMinutes, windowMs, rotateMs } = computeWindowConfig(
+/**
+ * Synchronously provisions the E2B sandbox, uploads manifest.tsv + metadata, and starts
+ * `run.sh` detached inside the VM. Returns a background `follow` thunk suitable for
+ * Next.js `after()` so Vercel serverless requests immediately return a live `sandboxId`
+ * (and immediately surface any E2B auth/quota/config errors!).
+ */
+export async function startJob(
+  id: string,
+  apiKey: string,
+  input: JobInput,
+): Promise<() => Promise<void>> {
+  const initialWindow = computeWindowConfig(
     input.endlessMode,
     input.windowMinutes,
     input.rotateAtMinutes,
@@ -782,13 +876,11 @@ export async function runJob(id: string, apiKey: string, input: JobInput) {
 
   const entries: ManifestEntry[] =
     input.type === "rar" ? buildManifestEntries(input.urls, input.nameHints) : [];
-  const bundleBase = safeName(input.label, "download").replace(
-    /(\.part\d+\.rar|\.rar|\.7z(\.\d{3})?|\.zip(\.\d{3})?)$/i,
-    "",
-  ) || "download";
-
-  const relay =
-    input.deliveryMode === "relay" ? buildRelayConfig(input.relayDest, bundleBase) : { envs: {}, label: null };
+  const bundleBase =
+    safeName(input.label, "download").replace(
+      /(\.part\d+\.rar|\.rar|\.7z(\.\d{3})?|\.zip(\.\d{3})?)$/i,
+      "",
+    ) || "download";
 
   const entry: RegistryEntry = {
     cancelled: false,
@@ -799,7 +891,6 @@ export async function runJob(id: string, apiKey: string, input: JobInput) {
     cycleCount: 1,
     workDir: "",
     runtimeEnvs: {},
-    relayRcloneConf: relay.rcloneConf,
   };
   registry.set(id, entry);
 
@@ -807,36 +898,51 @@ export async function runJob(id: string, apiKey: string, input: JobInput) {
     await patchJobRecord(id, {
       status: "running",
       endlessMode: input.endlessMode,
-      windowMinutes,
+      windowMinutes: initialWindow.windowMinutes,
       cycleCount: 1,
       deliveryMode: input.deliveryMode,
     });
     await appendJobLogs(id, [
-      `Provisioning E2B sandbox (${windowMinutes}m window · ${
+      `Provisioning E2B sandbox (${initialWindow.windowMinutes}m window · ${
         input.endlessMode
-          ? `Endless Mode ON — auto pause/resume every ${rotateAtMinutes}m`
+          ? `Endless Mode ON — auto pause/resume every ${initialWindow.rotateAtMinutes}m`
           : "Single-shot mode"
       })...`,
     ]);
 
-    const { sandbox, persistenceEnabled } = await createPersistentSandbox(
+    const { sandbox, persistenceEnabled, effectiveWindowMs } = await createPersistentSandbox(
       id,
       apiKey,
-      windowMs,
+      initialWindow.windowMs,
       input.endlessMode,
       input.volumeName,
+      input.label,
     );
+    const { windowMinutes, rotateAtMinutes, windowMs, rotateMs } = computeWindowConfig(
+      input.endlessMode,
+      Math.round(effectiveWindowMs / 60_000),
+      effectiveWindowMs < initialWindow.windowMs ? undefined : input.rotateAtMinutes,
+    );
+
     entry.sandbox = sandbox;
     entry.lastCycleAt = Date.now();
 
     if (entry.cancelled) {
       await sandbox.kill().catch(() => undefined);
-      return;
+      registry.delete(id);
+      return async () => undefined;
     }
 
     const home = (await sh(sandbox, "echo $HOME")).stdout.trim() || "/home/user";
     const workDir = input.volumeName.trim() ? `/mnt/fetch-vol/job-${id.slice(0, 8)}` : `${home}/job`;
     entry.workDir = workDir;
+
+    const relay =
+      input.deliveryMode === "relay"
+        ? buildRelayConfig(input.relayDest, bundleBase, workDir)
+        : { envs: {}, label: null };
+    entry.relayRcloneConf = relay.rcloneConf;
+    entry.relaySaJson = relay.saJson;
 
     const manifestMeta: JobManifestMeta = {
       entries,
@@ -867,29 +973,42 @@ export async function runJob(id: string, apiKey: string, input: JobInput) {
       },
     ];
 
-    await patchJobRecord(id, {
-      sandboxId: sandbox.sandboxId,
-      cycleStartedAt: new Date(entry.lastCycleAt),
-      expiresAt: new Date(entry.lastCycleAt + windowMs),
-      manifestJson: JSON.stringify(manifestMeta),
-      progressJson: JSON.stringify(initProgress),
-    });
+    await sh(sandbox, `rm -rf "${workDir}" "${home}/run.log" && mkdir -p "${workDir}/secrets" "${workDir}/meta"`);
 
-    await appendJobLogs(id, [
-      `Sandbox ${sandbox.sandboxId} is up${persistenceEnabled ? " (lifecycle: onTimeout=pause, autoResume=true)" : ""}.`,
-      input.volumeName.trim()
-        ? `Mounted E2B persistent volume "${input.volumeName.trim()}" at /mnt/fetch-vol.`
-        : `Workspace: ${workDir}`,
-    ]);
+    // Persist non-secret job descriptor inside the sandbox so any browser/Lambda can reattach cleanly
+    await sandbox.files.write(
+      `${workDir}/meta/job.json`,
+      JSON.stringify({
+        id,
+        sourceType: input.type,
+        sourceLabel: input.label,
+        pageUrl: input.pageUrl || null,
+        client: input.type === "rar" ? null : input.client,
+        endlessMode: input.endlessMode,
+        windowMinutes,
+        deliveryMode: input.deliveryMode,
+        manifest: manifestMeta,
+        createdAt: new Date().toISOString(),
+      }),
+    );
 
-    await sh(sandbox, `rm -rf "${workDir}" "${home}/run.log" && mkdir -p "${workDir}/secrets"`);
-
-    // Write manifest directly to disk (avoids ARG_MAX / E2BIG env var limits on hundreds of .rar files!)
+    // Write manifest directly to disk (avoids ARG_MAX / E2BIG env var limits on hundreds of .rar/Drive files!)
     if (input.type === "rar") {
       const tsv = serializeManifestTsv(entries);
       await sandbox.files.write(`${workDir}/manifest.tsv`, tsv);
       await appendJobLogs(id, [
-        `Wrote manifest.tsv (${entries.length} volume${entries.length === 1 ? "" : "s"}, ${(tsv.length / 1024).toFixed(1)} KB).`,
+        `Sandbox ${sandbox.sandboxId} is up${persistenceEnabled ? " (lifecycle: onTimeout=pause, autoResume=true)" : ""}.`,
+        input.volumeName.trim()
+          ? `Mounted E2B persistent volume "${input.volumeName.trim()}" at /mnt/fetch-vol.`
+          : `Workspace: ${workDir}`,
+        `Wrote manifest.tsv (${entries.length} item${entries.length === 1 ? "" : "s"}, ${(tsv.length / 1024).toFixed(1)} KB).`,
+      ]);
+    } else {
+      await appendJobLogs(id, [
+        `Sandbox ${sandbox.sandboxId} is up${persistenceEnabled ? " (lifecycle: onTimeout=pause, autoResume=true)" : ""}.`,
+        input.volumeName.trim()
+          ? `Mounted E2B persistent volume "${input.volumeName.trim()}" at /mnt/fetch-vol.`
+          : `Workspace: ${workDir}`,
       ]);
     }
 
@@ -897,6 +1016,8 @@ export async function runJob(id: string, apiKey: string, input: JobInput) {
       await sandbox.files.write(`${workDir}/secrets/headers.txt`, input.customHeaders.trim() + "\n");
       await sh(sandbox, `chmod 600 "${workDir}/secrets/headers.txt"`);
     }
+
+    const gdriveBareToken = extractBareGDriveToken(input.gdriveToken, input.relayDest);
 
     const envs: Record<string, string> = {
       WORK_DIR: workDir,
@@ -912,33 +1033,60 @@ export async function runJob(id: string, apiKey: string, input: JobInput) {
       RELAY_EXTRACT_SINGLE: input.relayExtractSingle ? "1" : "0",
       MAGNET: input.type === "magnet" ? input.urls[0] : "",
       TORRENT_URL: input.type === "torrent" ? input.urls[0] : "",
+      ...(gdriveBareToken ? { GDRIVE_ACCESS_TOKEN: gdriveBareToken } : {}),
       ...relay.envs,
     };
     entry.runtimeEnvs = envs;
 
-    await launchPipelineScript(sandbox, home, workDir, envs, false, relay.rcloneConf);
+    await launchPipelineScript(sandbox, home, workDir, envs, false, relay.rcloneConf, relay.saJson);
 
-    const { outcome, sandbox: finalSandbox } = await follow(id, apiKey, sandbox, entry, {
-      mode: "pipeline",
-      home,
-      statusFile: `${workDir}/status`,
-      logFile: `${home}/run.log`,
-      procPattern: `[b]ash ${home}/run.sh`,
-      running: ["running"],
-      endlessMode: input.endlessMode,
-      windowMs,
-      rotateMs,
+    await patchJobRecord(id, {
+      sandboxId: sandbox.sandboxId,
+      windowMinutes,
+      cycleStartedAt: new Date(entry.lastCycleAt),
+      expiresAt: new Date(entry.lastCycleAt + windowMs),
+      manifestJson: JSON.stringify(manifestMeta),
+      progressJson: JSON.stringify(initProgress),
     });
 
-    await finalizeOutcome(id, finalSandbox, entry, outcome, relay.label);
+    return async () => {
+      try {
+        const { outcome, sandbox: finalSandbox } = await follow(id, apiKey, sandbox, entry, {
+          mode: "pipeline",
+          home,
+          statusFile: `${workDir}/status`,
+          logFile: `${home}/run.log`,
+          procPattern: `[b]ash ${home}/run.sh`,
+          running: ["running"],
+          endlessMode: input.endlessMode,
+          windowMs,
+          rotateMs,
+        });
+        await finalizeOutcome(id, finalSandbox, entry, outcome, relay.label);
+      } catch (e) {
+        if (entry.cancelled || entry.pausing) return;
+        const msg = friendlyError(e);
+        await appendJobLogs(id, [`ERROR: ${msg}`]).catch(() => undefined);
+        await patchJobRecord(id, { status: "failed", error: msg }).catch(() => undefined);
+      } finally {
+        registry.delete(id);
+      }
+    };
   } catch (e) {
-    if (entry.cancelled || entry.pausing) return;
+    registry.delete(id);
+    if (entry.sandbox) {
+      await entry.sandbox.kill().catch(() => undefined);
+    }
     const msg = friendlyError(e);
     await appendJobLogs(id, [`ERROR: ${msg}`]).catch(() => undefined);
     await patchJobRecord(id, { status: "failed", error: msg }).catch(() => undefined);
-  } finally {
-    registry.delete(id);
+    throw new Error(msg);
   }
+}
+
+export async function runJob(id: string, apiKey: string, input: JobInput) {
+  const followTask = await startJob(id, apiKey, input);
+  await followTask();
 }
 
 // ---------------------------------------------------------------- Manual Pause ($0/hr compute!)
@@ -995,15 +1143,19 @@ export async function pauseJob(id: string, apiKey: string): Promise<{ ok: boolea
 }
 
 // ---------------------------------------------------------------- Resume / Retry failed parts
-export async function resumeJob(id: string, apiKey: string, opts: ResumeOptions = {}) {
+export async function startResumeJob(
+  id: string,
+  apiKey: string,
+  opts: ResumeOptions = {},
+): Promise<() => Promise<void>> {
   const row = await getJob(id);
   if (!row || !row.sandboxId) {
     throw new Error("This job does not have a resumable sandbox.");
   }
-  if (registry.has(id)) return;
+  if (registry.has(id)) return async () => undefined;
 
   const manifest = parseJsonSafe<JobManifestMeta>(row.manifestJson);
-  const { windowMinutes, rotateAtMinutes, windowMs, rotateMs } = computeWindowConfig(
+  const { windowMinutes, windowMs, rotateMs } = computeWindowConfig(
     row.endlessMode,
     row.windowMinutes,
     manifest?.rotateAtMinutes,
@@ -1024,10 +1176,6 @@ export async function resumeJob(id: string, apiKey: string, opts: ResumeOptions 
       /(\.part\d+\.rar|\.rar|\.7z(\.\d{3})?|\.zip(\.\d{3})?)$/i,
       "",
     ) || "download";
-  const relay =
-    manifest?.deliveryMode === "relay"
-      ? buildRelayConfig(opts.relayDest, bundleBase)
-      : { envs: {}, label: manifest?.relayDestLabel ?? null };
 
   const nextCycle = row.cycleCount + 1;
   const entry: RegistryEntry = {
@@ -1039,7 +1187,6 @@ export async function resumeJob(id: string, apiKey: string, opts: ResumeOptions 
     cycleCount: nextCycle,
     workDir: manifest?.workDir || "/home/user/job",
     runtimeEnvs: {},
-    relayRcloneConf: relay.rcloneConf,
   };
   registry.set(id, entry);
 
@@ -1062,6 +1209,13 @@ export async function resumeJob(id: string, apiKey: string, opts: ResumeOptions 
     const home = (await sh(sandbox, "echo $HOME")).stdout.trim() || "/home/user";
     const workDir = manifest?.workDir || `${home}/job`;
     entry.workDir = workDir;
+
+    const relay =
+      manifest?.deliveryMode === "relay"
+        ? buildRelayConfig(opts.relayDest, bundleBase, workDir)
+        : { envs: {}, label: manifest?.relayDestLabel ?? null };
+    entry.relayRcloneConf = relay.rcloneConf;
+    entry.relaySaJson = relay.saJson;
 
     // Count existing run.log lines so we don't duplicate old log output!
     const wcOut = await sh(sandbox, `wc -l < "${home}/run.log" 2>/dev/null || echo 0`);
@@ -1099,6 +1253,8 @@ export async function resumeJob(id: string, apiKey: string, opts: ResumeOptions 
       await sh(sandbox, `chmod 600 "${workDir}/secrets/headers.txt"`);
     }
 
+    const gdriveBareToken = extractBareGDriveToken(opts.gdriveToken, opts.relayDest);
+
     const envs: Record<string, string> = {
       WORK_DIR: workDir,
       SRC_TYPE: row.sourceType,
@@ -1113,6 +1269,7 @@ export async function resumeJob(id: string, apiKey: string, opts: ResumeOptions 
       RELAY_EXTRACT_SINGLE: manifest?.relayExtractSingle ? "1" : "0",
       MAGNET: row.sourceType === "magnet" ? manifest?.sourceUrl ?? "" : "",
       TORRENT_URL: row.sourceType === "torrent" ? manifest?.sourceUrl ?? "" : "",
+      ...(gdriveBareToken ? { GDRIVE_ACCESS_TOKEN: gdriveBareToken } : {}),
       ...relay.envs,
     };
     entry.runtimeEnvs = envs;
@@ -1120,35 +1277,49 @@ export async function resumeJob(id: string, apiKey: string, opts: ResumeOptions 
     const procPattern = `[b]ash ${home}/run.sh`;
     const check = await sh(
       sandbox,
-      `(pgrep -f "${procPattern}" >/dev/null && echo alive || echo dead); cat "${workDir}/status" 2>/dev/null || echo none`,
+      `${aliveCheckCmd(`${workDir}/state/worker.pid`, procPattern)}; cat "${workDir}/status" 2>/dev/null || echo none`,
     );
     const [aliveLine, stLine] = check.stdout.split("\n").map((s) => s.trim());
 
     if (aliveLine !== "alive" || stLine !== "running") {
-      await launchPipelineScript(sandbox, home, workDir, envs, true, relay.rcloneConf);
+      await launchPipelineScript(sandbox, home, workDir, envs, true, relay.rcloneConf, relay.saJson);
     }
 
-    const { outcome, sandbox: finalSandbox } = await follow(id, apiKey, sandbox, entry, {
-      mode: "pipeline",
-      home,
-      statusFile: `${workDir}/status`,
-      logFile: `${home}/run.log`,
-      procPattern,
-      running: ["running"],
-      endlessMode: row.endlessMode,
-      windowMs,
-      rotateMs,
-    });
-
-    await finalizeOutcome(id, finalSandbox, entry, outcome, relay.label);
+    return async () => {
+      try {
+        const { outcome, sandbox: finalSandbox } = await follow(id, apiKey, sandbox, entry, {
+          mode: "pipeline",
+          home,
+          statusFile: `${workDir}/status`,
+          logFile: `${home}/run.log`,
+          procPattern,
+          running: ["running"],
+          endlessMode: row.endlessMode,
+          windowMs,
+          rotateMs,
+        });
+        await finalizeOutcome(id, finalSandbox, entry, outcome, relay.label);
+      } catch (e) {
+        if (entry.cancelled || entry.pausing) return;
+        const msg = friendlyError(e);
+        await appendJobLogs(id, [`ERROR: ${msg}`]).catch(() => undefined);
+        await patchJobRecord(id, { status: "failed", error: msg }).catch(() => undefined);
+      } finally {
+        registry.delete(id);
+      }
+    };
   } catch (e) {
-    if (entry.cancelled || entry.pausing) return;
+    registry.delete(id);
     const msg = friendlyError(e);
     await appendJobLogs(id, [`ERROR: ${msg}`]).catch(() => undefined);
-    await patchJobRecord(id, { status: "failed", error: msg }).catch(() => undefined);
-  } finally {
-    registry.delete(id);
+    await patchJobRecord(id, { status: row.status, error: msg }).catch(() => undefined);
+    throw new Error(msg);
   }
+}
+
+export async function resumeJob(id: string, apiKey: string, opts: ResumeOptions = {}) {
+  const followTask = await startResumeJob(id, apiKey, opts);
+  await followTask();
 }
 
 // ---------------------------------------------------------------- Sandbox Handoff (fresh VM skipping completed/relayed parts!)
@@ -1189,6 +1360,7 @@ export async function handoffJob(id: string, apiKey: string, opts: ResumeOptions
     client: (row.client as TorrentClient) || "qbittorrent",
     password: opts.password ?? "",
     customHeaders: opts.customHeaders ?? "",
+    gdriveToken: opts.gdriveToken ?? "",
     pageUrl: row.pageUrl ?? "",
     label: row.sourceLabel,
     endlessMode: row.endlessMode,
@@ -1203,7 +1375,7 @@ export async function handoffJob(id: string, apiKey: string, opts: ResumeOptions
     volumeName: manifest.volumeName ?? "",
   };
 
-  return () => runJob(id, apiKey, input);
+  return await startJob(id, apiKey, input);
 }
 
 // ---------------------------------------------------------------- Serverless heartbeat tick (for Vercel / restarts)
@@ -1212,7 +1384,7 @@ export async function tickJob(id: string, apiKey: string): Promise<void> {
   if (registry.has(id)) return;
   const row = await getJob(id);
   if (!row || !row.sandboxId) return;
-  if (!["running", "cycling", "uploading"].includes(row.status)) return;
+  if (!["queued", "running", "cycling", "uploading"].includes(row.status)) return;
 
   const manifest = parseJsonSafe<JobManifestMeta>(row.manifestJson);
   const { windowMs, rotateMs } = computeWindowConfig(
@@ -1222,8 +1394,11 @@ export async function tickJob(id: string, apiKey: string): Promise<void> {
   );
 
   const workDir = manifest?.workDir || "/home/user/job";
-  const { sandbox } = await connectResilient(row.sandboxId, apiKey, windowMs);
+  const { sandbox, rebooted } = await connectResilient(row.sandboxId, apiKey, windowMs);
   const home = (await sh(sandbox, "echo $HOME")).stdout.trim() || "/home/user";
+  const isUpload = row.status === "uploading";
+  const procPattern = isUpload ? `[b]ash ${home}/upload.sh` : `[b]ash ${home}/run.sh`;
+  const pidFile = isUpload ? `${workDir}/state/upload.pid` : `${workDir}/state/worker.pid`;
 
   // Check if proactive rotation is due in serverless mode
   const cycleAge = row.cycleStartedAt ? Date.now() - row.cycleStartedAt.getTime() : 0;
@@ -1246,6 +1421,8 @@ export async function tickJob(id: string, apiKey: string): Promise<void> {
         BUNDLE_MODE: manifest?.bundleMode ?? "auto",
         DELIVERY_MODE: manifest?.deliveryMode ?? "sandbox",
         CONCURRENCY: String(manifest?.concurrency ?? 3),
+        RELAY_WATERMARK_MB: String(manifest?.relayWatermarkMb ?? 3072),
+        RELAY_EXTRACT_SINGLE: manifest?.relayExtractSingle ? "1" : "0",
         MAGNET: row.sourceType === "magnet" ? manifest?.sourceUrl ?? "" : "",
         TORRENT_URL: row.sourceType === "torrent" ? manifest?.sourceUrl ?? "" : "",
       },
@@ -1257,56 +1434,141 @@ export async function tickJob(id: string, apiKey: string): Promise<void> {
       tempEntry,
       home,
       windowMs,
-      row.status === "uploading" ? "upload" : "pipeline",
-      row.status === "uploading" ? `[b]ash ${home}/upload.sh` : `[b]ash ${home}/run.sh`,
+      isUpload ? "upload" : "pipeline",
+      procPattern,
     );
     return;
   }
 
-  // Pull latest tail + progress.json
-  const statusFile = row.status === "uploading" ? `${workDir}/upload_status` : `${workDir}/status`;
-  const logFile = row.status === "uploading" ? `${home}/upload.log` : `${home}/run.log`;
+  // Pull status, liveness, and up to last 600 log lines from sandbox
+  const statusFile = isUpload ? `${workDir}/upload_status` : `${workDir}/status`;
+  const logFile = isUpload ? `${home}/upload.log` : `${home}/run.log`;
   const r = await sh(
     sandbox,
-    `cat "${statusFile}" 2>/dev/null || echo none; tail -n 120 "${logFile}" 2>/dev/null || true`,
-    { timeoutMs: 20_000 },
+    `cat "${statusFile}" 2>/dev/null || echo none; ${aliveCheckCmd(pidFile, procPattern)}; tail -n 600 "${logFile}" 2>/dev/null || true`,
+    { timeoutMs: 25_000 },
   );
   const lines = r.stdout.split("\n");
   const status = (lines[0] ?? "").trim();
-  const tailText = lines.slice(1).join("\n").trim();
+  const alive = (lines[1] ?? "").trim() === "alive";
+  const logBody = lines.slice(2).join("\n").trimEnd();
+
+  // If sandbox rebooted or paused at checkpoint during active pipeline, restart resumable script
+  if (!isUpload && (rebooted || (status === "paused_checkpoint" && !alive))) {
+    const resumeEnvs: Record<string, string> = {
+      WORK_DIR: workDir,
+      SRC_TYPE: row.sourceType,
+      TORRENT_CLIENT: row.client || "qbittorrent",
+      PAGE_URL: row.pageUrl ?? "",
+      BUNDLE_NAME: safeName(row.sourceLabel, "download"),
+      BUNDLE_MODE: manifest?.bundleMode ?? "auto",
+      DELIVERY_MODE: manifest?.deliveryMode ?? "sandbox",
+      CONCURRENCY: String(manifest?.concurrency ?? 3),
+      RELAY_WATERMARK_MB: String(manifest?.relayWatermarkMb ?? 3072),
+      RELAY_EXTRACT_SINGLE: manifest?.relayExtractSingle ? "1" : "0",
+      MAGNET: row.sourceType === "magnet" ? manifest?.sourceUrl ?? "" : "",
+      TORRENT_URL: row.sourceType === "torrent" ? manifest?.sourceUrl ?? "" : "",
+    };
+    await launchPipelineScript(sandbox, home, workDir, resumeEnvs, true);
+    await appendJobLogs(id, ["CYCLE: Detected snapshot wake/reboot — restarted resumable pipeline (RESUME=1)."]);
+  }
 
   const existing = parseJsonSafe<JobProgress>(row.progressJson);
-  const telemetry =
-    row.status === "uploading" ? existing : await readTelemetry(sandbox, workDir, existing);
+  const telemetry = isUpload ? existing : await readTelemetry(sandbox, workDir, existing);
 
   const patch: Partial<typeof import("@/db/schema").jobs.$inferInsert> = {};
-  if (telemetry) patch.progressJson = JSON.stringify(telemetry);
-  if (tailText && !row.logs.endsWith(tailText.slice(-120))) {
-    patch.logs = tailText;
+  if (row.status === "queued" && status === "running") {
+    patch.status = "running";
   }
-  if (status === "done" && row.status !== "uploading") {
+  if (telemetry) patch.progressJson = JSON.stringify(telemetry);
+  if (logBody) {
+    // Keep non-empty boot header line(s) from DB if run.log doesn't include them, avoiding flickering overwrites
+    const normalized = logBody + "\n";
+    if (!isUpload) {
+      patch.logs = normalized;
+    } else {
+      const marker = "--- Streaming final artifact to cloud storage ---";
+      const idx = row.logs.lastIndexOf(marker);
+      const prefix = idx >= 0 ? row.logs.slice(0, idx + marker.length) + "\n" : "";
+      patch.logs = prefix + normalized;
+    }
+  }
+
+  const elapsedSec = row.cycleStartedAt
+    ? row.totalRuntimeSec + Math.max(0, Math.round((Date.now() - row.cycleStartedAt.getTime()) / 1000))
+    : row.totalRuntimeSec;
+
+  if (status === "done" && !isUpload) {
     const resultPath = (await sh(sandbox, `cat "${workDir}/result.txt"`)).stdout.trim();
-    const size = Number(
-      (await sh(sandbox, `du -sb "$P" | awk '{print $1}'`, { envs: { P: resultPath } })).stdout.trim(),
-    );
+    const isFolder =
+      (await sh(sandbox, `[ -d "$P" ] && echo 1 || echo 0`, { envs: { P: resultPath } })).stdout.trim() ===
+      "1";
+    const sizeStr = isFolder
+      ? (await sh(sandbox, `du -sb "$P" | awk '{print $1}'`, { envs: { P: resultPath } })).stdout.trim()
+      : (await sh(sandbox, `stat -c %s "$P"`, { envs: { P: resultPath } })).stdout.trim();
+    const size = Number(sizeStr);
+    if (telemetry) {
+      telemetry.isFolderResult = isFolder;
+      telemetry.phase = "done";
+      patch.progressJson = JSON.stringify(telemetry);
+    }
     patch.status = "ready";
     patch.resultPath = resultPath;
     patch.resultName = resultPath.split("/").pop() ?? "result";
-    patch.resultSize = Number.isFinite(size) ? size : null;
+    patch.resultSize = Number.isFinite(size) && size > 0 ? size : null;
+    patch.totalRuntimeSec = elapsedSec;
+    patch.error = null;
   } else if (status === "done_relayed") {
+    const resTarget =
+      (await sh(sandbox, `cat "${workDir}/result.txt" 2>/dev/null || true`)).stdout.trim() ||
+      manifest?.relayDestLabel ||
+      "cloud remote";
     patch.status = "delivered";
-    patch.deliveredTo = manifest?.relayDestLabel ?? "cloud remote";
+    patch.deliveredTo = manifest?.relayDestLabel ?? resTarget;
+    patch.resultPath = resTarget;
+    patch.resultName = `${telemetry?.relayedVolumes ?? telemetry?.totalVolumes ?? 1} item(s) relayed`;
+    patch.resultSize = telemetry?.downloadedBytes ?? null;
+    patch.totalRuntimeSec = elapsedSec;
+    patch.error = null;
     await sandbox.kill().catch(() => undefined);
   } else if (status === "partial_failed") {
     await pauseSandboxSafe(sandbox).catch(() => undefined);
     patch.status = "paused";
     patch.pausedAt = new Date();
-    patch.error = "Some volumes failed. Paused snapshot safely — retry or patch URLs.";
+    patch.totalRuntimeSec = elapsedSec;
+    patch.error =
+      "Some items failed. Completed files are safely paused in your sandbox ($0/hr compute). Inspect the Volumes tab to retry or swap URLs.";
   } else if (status === "failed") {
-    patch.status = "failed";
-    patch.error = "Sandbox job failed. See terminal log.";
-  } else if (status === "done" && row.status === "uploading") {
+    if (isUpload) {
+      patch.status = "ready";
+      patch.error =
+        "Cloud upload failed. See the terminal log — your artifact is still safe in the sandbox.";
+    } else {
+      const snap = await pauseSandboxSafe(sandbox).catch(() => null);
+      patch.status = "failed";
+      patch.pausedAt = snap ? new Date() : null;
+      patch.totalRuntimeSec = elapsedSec;
+      patch.error = snap
+        ? "Sandbox task failed (snapshot paused so completed files are preserved — you can Resume/Retry or Destroy)."
+        : "Sandbox job failed. See terminal log.";
+    }
+  } else if (status === "done" && isUpload) {
     patch.status = "delivered";
+    patch.error = null;
+    await sh(
+      sandbox,
+      `rm -f "${home}/.config/rclone/rclone.conf" "${workDir}/secrets/gdrive-sa.json"`,
+    ).catch(() => undefined);
+  } else if (!alive && status === "running" && !isUpload && cycleAge > 15_000) {
+    // Re-check status once in case the worker exited cleanly right between commands
+    const recheck = (await sh(sandbox, `cat "${statusFile}" 2>/dev/null || echo none`)).stdout.trim();
+    if (recheck === "running") {
+      const snap = await pauseSandboxSafe(sandbox).catch(() => null);
+      patch.status = "failed";
+      patch.pausedAt = snap ? new Date() : null;
+      patch.error =
+        "Sandbox worker stopped unexpectedly (possible OOM or disk full). Snapshot paused — click Resume to continue.";
+    }
   }
 
   if (Object.keys(patch).length > 0) {
@@ -1314,14 +1576,143 @@ export async function tickJob(id: string, apiKey: string): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- Live E2B Sandbox Discovery & Attach
+export type LiveSandboxSummary = {
+  sandboxId: string;
+  state: "running" | "paused";
+  label: string;
+  jobId: string | null;
+  startedAt: string;
+  endAt: string;
+  cpuCount: number;
+  memoryMB: number;
+};
+
+export async function listUserSandboxes(apiKey: string): Promise<LiveSandboxSummary[]> {
+  const paginator = Sandbox.list({
+    apiKey,
+    query: {
+      metadata: { app: "fetch-agent" },
+      state: ["running", "paused"],
+    },
+    limit: 25,
+  });
+  const items = await paginator.nextItems();
+  return items.map((s) => ({
+    sandboxId: s.sandboxId,
+    state: s.state,
+    label: s.metadata?.label || `Sandbox ${s.sandboxId.slice(0, 12)}`,
+    jobId: s.metadata?.job || null,
+    startedAt: s.startedAt instanceof Date ? s.startedAt.toISOString() : String(s.startedAt),
+    endAt: s.endAt instanceof Date ? s.endAt.toISOString() : String(s.endAt),
+    cpuCount: s.cpuCount,
+    memoryMB: s.memoryMB,
+  }));
+}
+
+export async function inspectAndAttachSandbox(
+  sandboxId: string,
+  apiKey: string,
+): Promise<{
+  id: string;
+  sandboxId: string;
+  status: string;
+  sourceType: string;
+  sourceLabel: string;
+  pageUrl: string | null;
+  client: string | null;
+  endlessMode: boolean;
+  windowMinutes: number;
+  deliveryMode: string;
+  manifest: JobManifestMeta | null;
+  progress: JobProgress | null;
+  resultPath: string | null;
+  resultName: string | null;
+  resultSize: number | null;
+  logs: string;
+}> {
+  const { sandbox } = await connectResilient(sandboxId, apiKey);
+  const home = (await sh(sandbox, "echo $HOME")).stdout.trim() || "/home/user";
+  // Find job metadata in either /mnt/fetch-vol/job-* or $HOME/job
+  const metaProbe = await sh(
+    sandbox,
+    `for d in "${home}/job" /mnt/fetch-vol/job-*; do if [ -d "$d" ]; then echo "$d"; break; fi; done`,
+  );
+  const workDir = metaProbe.stdout.trim() || `${home}/job`;
+  const metaRaw = (await sh(sandbox, `cat "${workDir}/meta/job.json" 2>/dev/null || true`)).stdout.trim();
+  const meta = parseJsonSafe<{
+    id?: string;
+    sourceType?: string;
+    sourceLabel?: string;
+    pageUrl?: string | null;
+    client?: string | null;
+    endlessMode?: boolean;
+    windowMinutes?: number;
+    deliveryMode?: string;
+    manifest?: JobManifestMeta;
+  }>(metaRaw);
+
+  const stRaw = (await sh(sandbox, `cat "${workDir}/status" 2>/dev/null || echo none`)).stdout.trim();
+  const aliveRaw = (
+    await sh(sandbox, aliveCheckCmd(`${workDir}/state/worker.pid`, `[b]ash ${home}/run.sh`))
+  ).stdout.trim();
+  const logsRaw = (await sh(sandbox, `tail -n 500 "${home}/run.log" 2>/dev/null || true`)).stdout;
+  const telemetry = await readTelemetry(sandbox, workDir, null);
+
+  let status = "running";
+  let resultPath: string | null = null;
+  let resultName: string | null = null;
+  let resultSize: number | null = null;
+
+  if (stRaw === "done") {
+    status = "ready";
+    resultPath = (await sh(sandbox, `cat "${workDir}/result.txt" 2>/dev/null || true`)).stdout.trim() || null;
+    if (resultPath) {
+      resultName = resultPath.split("/").pop() ?? "result";
+      const sz = Number(
+        (await sh(sandbox, `du -sb "$P" 2>/dev/null | awk '{print $1}'`, { envs: { P: resultPath } })).stdout.trim(),
+      );
+      if (Number.isFinite(sz) && sz > 0) resultSize = sz;
+    }
+  } else if (stRaw === "done_relayed") {
+    status = "delivered";
+  } else if (stRaw === "partial_failed" || stRaw === "paused_checkpoint") {
+    status = "paused";
+  } else if (stRaw === "failed" || (stRaw === "running" && aliveRaw !== "alive")) {
+    status = "failed";
+  }
+
+  return {
+    id:
+      meta?.id && /^[0-9a-f-]{36}$/i.test(meta.id)
+        ? meta.id
+        : crypto.randomUUID(),
+    sandboxId: sandbox.sandboxId,
+    status,
+    sourceType: meta?.sourceType ?? "rar",
+    sourceLabel: meta?.sourceLabel ?? `Sandbox ${sandbox.sandboxId.slice(0, 12)}`,
+    pageUrl: meta?.pageUrl ?? null,
+    client: meta?.client ?? null,
+    endlessMode: meta?.endlessMode !== false,
+    windowMinutes: meta?.windowMinutes ?? 58,
+    deliveryMode: meta?.deliveryMode ?? "sandbox",
+    manifest: meta?.manifest ?? null,
+    progress: telemetry,
+    resultPath,
+    resultName,
+    resultSize,
+    logs: logsRaw || `Attached to E2B sandbox ${sandbox.sandboxId} (status: ${stRaw}).\n`,
+  };
+}
+
 // ---------------------------------------------------------------- Post-job Cloud upload
-export async function runUpload(
+export async function startUploadJob(
   id: string,
   apiKey: string,
   sandboxId: string,
   filePath: string,
   dest: CloudDestination,
-) {
+): Promise<() => Promise<void>> {
   const row = await getJob(id);
   const manifest = parseJsonSafe<JobManifestMeta>(row?.manifestJson);
   const { windowMs, rotateMs } = computeWindowConfig(
@@ -1343,8 +1734,9 @@ export async function runUpload(
   registry.set(id, entry);
 
   try {
-    await patchJobRecord(id, { status: "uploading", error: null });
-    await appendJobLogs(id, ["", "--- Streaming final artifact to cloud storage ---"]);
+    const label = describeDestination(dest);
+    await patchJobRecord(id, { status: "uploading", deliveredTo: label, error: null });
+    await appendJobLogs(id, ["", `--- Streaming final artifact to ${label} ---`]);
     const { sandbox } = await connectResilient(sandboxId, apiKey, windowMs);
     entry.sandbox = sandbox;
     const home = (await sh(sandbox, "echo $HOME")).stdout.trim() || "/home/user";
@@ -1356,11 +1748,24 @@ export async function runUpload(
       FILE: filePath,
       UPLOAD_MODE: dest.mode,
     };
-    const label = describeDestination(dest);
 
     if (dest.mode === "put") {
       envs.UPLOAD_URL = dest.url;
       envs.UPLOAD_HEADERS = dest.headers;
+    } else if (dest.mode === "gdrive") {
+      const gd = buildGDriveRcloneConfig(dest, `${workDir}/secrets/gdrive-sa.json`, undefined, {
+        clientId: process.env.GOOGLE_CLIENT_ID,
+        clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+      });
+      if (gd.saJson) {
+        await sh(sandbox, `mkdir -p "${workDir}/secrets"`);
+        await sandbox.files.write(`${workDir}/secrets/gdrive-sa.json`, gd.saJson);
+        await sh(sandbox, `chmod 600 "${workDir}/secrets/gdrive-sa.json"`);
+      }
+      await sh(sandbox, `mkdir -p "${home}/.config/rclone"`);
+      await sandbox.files.write(`${home}/.config/rclone/rclone.conf`, gd.rcloneConf);
+      await sh(sandbox, `chmod 600 "${home}/.config/rclone/rclone.conf"`);
+      envs.RCLONE_DEST = gd.target;
     } else if (dest.mode === "s3") {
       const key = (dest.key.trim() || filePath.split("/").pop() || "file").replace(/^\/+/, "");
       envs.BUCKET = dest.bucket;
@@ -1383,42 +1788,69 @@ export async function runUpload(
     await sandbox.files.write(`${home}/upload.sh`, UPLOAD_SCRIPT);
     await sh(
       sandbox,
-      `rm -f "${workDir}/upload_status" "${home}/upload.log"; setsid nohup bash "${home}/upload.sh" > "${home}/upload.log" 2>&1 < /dev/null &`,
+      `rm -f "${workDir}/upload_status" "${home}/upload.log"; mkdir -p "${workDir}/state"; setsid nohup bash "${home}/upload.sh" > "${home}/upload.log" 2>&1 < /dev/null & disown 2>/dev/null || true`,
       { envs },
     );
 
-    const { outcome, sandbox: finalSandbox } = await follow(id, apiKey, sandbox, entry, {
-      mode: "upload",
-      home,
-      statusFile: `${workDir}/upload_status`,
-      logFile: `${home}/upload.log`,
-      procPattern: `[b]ash ${home}/upload.sh`,
-      running: ["uploading"],
-      endlessMode: row?.endlessMode ?? true,
-      windowMs,
-      rotateMs,
-    });
+    return async () => {
+      try {
+        const { outcome, sandbox: finalSandbox } = await follow(id, apiKey, sandbox, entry, {
+          mode: "upload",
+          home,
+          statusFile: `${workDir}/upload_status`,
+          logFile: `${home}/upload.log`,
+          procPattern: `[b]ash ${home}/upload.sh`,
+          running: ["uploading"],
+          endlessMode: row?.endlessMode ?? true,
+          windowMs,
+          rotateMs,
+        });
 
-    if (outcome === "cancelled" || outcome === "paused") return;
-    if (outcome === "done") {
-      await patchJobRecord(id, { status: "delivered", deliveredTo: label, error: null });
-    } else {
-      await patchJobRecord(id, {
-        status: "ready",
-        error: "Cloud upload failed. See the terminal log — your artifact is still safe in the sandbox.",
-      });
-    }
-    await sh(finalSandbox, `rm -f "${home}/.config/rclone/rclone.conf"`).catch(() => undefined);
+        if (outcome === "cancelled" || outcome === "paused") return;
+        if (outcome === "done") {
+          await patchJobRecord(id, { status: "delivered", deliveredTo: label, error: null });
+        } else {
+          await patchJobRecord(id, {
+            status: "ready",
+            error: "Cloud upload failed. See the terminal log — your artifact is still safe in the sandbox.",
+          });
+        }
+        await sh(
+          finalSandbox,
+          `rm -f "${home}/.config/rclone/rclone.conf" "${workDir}/secrets/gdrive-sa.json"`,
+        ).catch(() => undefined);
+      } catch (e) {
+        if (entry.cancelled || entry.pausing) return;
+        await appendJobLogs(id, [`ERROR: ${friendlyError(e)}`]).catch(() => undefined);
+        await patchJobRecord(id, {
+          status: "ready",
+          error: `Cloud upload failed: ${friendlyError(e)}`,
+        }).catch(() => undefined);
+      } finally {
+        registry.delete(id);
+      }
+    };
   } catch (e) {
-    if (entry.cancelled || entry.pausing) return;
-    await appendJobLogs(id, [`ERROR: ${friendlyError(e)}`]).catch(() => undefined);
+    registry.delete(id);
+    const msg = friendlyError(e);
+    await appendJobLogs(id, [`ERROR: ${msg}`]).catch(() => undefined);
     await patchJobRecord(id, {
       status: "ready",
-      error: `Cloud upload failed: ${friendlyError(e)}`,
+      error: `Cloud upload failed: ${msg}`,
     }).catch(() => undefined);
-  } finally {
-    registry.delete(id);
+    throw new Error(msg);
   }
+}
+
+export async function runUpload(
+  id: string,
+  apiKey: string,
+  sandboxId: string,
+  filePath: string,
+  dest: CloudDestination,
+) {
+  const followTask = await startUploadJob(id, apiKey, sandboxId, filePath, dest);
+  await followTask();
 }
 
 // ---------------------------------------------------------------- Cancel / destroy

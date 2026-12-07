@@ -1,29 +1,39 @@
 import { after } from "next/server";
-import { getJob } from "@/db/store";
+import { getJob, getOrRehydrateJob, serializeClientJob } from "@/db/store";
+import type { JobFallbackSnapshot } from "@/lib/client-types";
 import { validateCloudDestination } from "@/lib/dest-validate";
-import { runUpload } from "@/lib/runner";
+import { friendlyError, startUploadJob } from "@/lib/runner";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
-  const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!body) return Response.json({ error: "Invalid request body." }, { status: 400 });
+  let body: Record<string, unknown>;
+  try {
+    body = await req.json();
+  } catch {
+    return Response.json({ error: "Invalid request body." }, { status: 400 });
+  }
 
   const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
   if (!apiKey) {
-    return Response.json({ error: "Your E2B API key is required to reach the sandbox." }, { status: 400 });
+    return Response.json({ error: "Enter your E2B API key first." }, { status: 400 });
   }
 
-  const job = await getJob(id);
-  if (!job) return Response.json({ error: "Not found" }, { status: 404 });
-  if (!["ready", "delivered"].includes(job.status) || !job.sandboxId || !job.resultPath) {
-    return Response.json({ error: "The final artifact isn't ready to upload yet." }, { status: 409 });
-  }
-  if (job.deliveryMode === "relay" && job.status === "delivered") {
+  const fallback =
+    body.fallbackJob && typeof body.fallbackJob === "object"
+      ? (body.fallbackJob as Partial<JobFallbackSnapshot>)
+      : null;
+  const job = await getOrRehydrateJob(id, fallback);
+  if (
+    !job ||
+    !job.sandboxId ||
+    !job.resultPath ||
+    !["ready", "delivered"].includes(job.status)
+  ) {
     return Response.json(
-      { error: "All volumes were already relayed directly to your cloud destination." },
+      { error: "This artifact is not ready or the sandbox has already closed." },
       { status: 409 },
     );
   }
@@ -33,10 +43,20 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     return Response.json({ error: validated.error }, { status: 400 });
   }
 
-  const sandboxId = job.sandboxId;
-  const resultPath = job.resultPath;
-  after(async () => {
-    await runUpload(id, apiKey, sandboxId, resultPath, validated.dest);
-  });
-  return Response.json({ ok: true });
+  try {
+    const followTask = await startUploadJob(
+      id,
+      apiKey,
+      job.sandboxId,
+      job.resultPath,
+      validated.dest,
+    );
+    after(async () => {
+      await followTask();
+    });
+    const updated = (await getJob(id)) ?? job;
+    return Response.json({ ok: true, job: serializeClientJob(updated, true) });
+  } catch (e) {
+    return Response.json({ error: friendlyError(e) }, { status: 502 });
+  }
 }

@@ -34,6 +34,9 @@ const FORMAT_LABELS: Record<string, string> = {
   "split-7z": "7-Zip split (.7z.NNN)",
   "split-zip": "ZIP split (.zip.NNN)",
   "split-num": "Numeric split (.NNN)",
+  gdrive: "Google Drive file",
+  "gdrive-folder": "Google Drive folder",
+  "direct-file": "Direct file",
   single: "Archive",
 };
 

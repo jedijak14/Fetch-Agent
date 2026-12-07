@@ -22,6 +22,7 @@ import {
   formatBytes,
   formatDuration,
   formatSpeed,
+  toFallbackSnapshot,
   type ClientJob,
   type CloudDestination,
 } from "@/lib/client-types";
@@ -216,8 +217,10 @@ export function ExecutionCard({
   onHandoff,
   onStop,
   onUpload,
+  onRefresh,
   busyAction,
   actionError,
+  tickWarning,
 }: {
   job: ClientJob;
   apiKey: string;
@@ -228,16 +231,18 @@ export function ExecutionCard({
   onHandoff: (opts?: { relayDest?: CloudDestination; password?: string }) => void;
   onStop: () => void;
   onUpload: (dest: CloudDestination) => void;
+  onRefresh?: () => void;
   busyAction: string | null;
   actionError: string | null;
+  tickWarning?: string | null;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showCloudUpload, setShowCloudUpload] = useState(false);
   const [showResumeForm, setShowResumeForm] = useState(false);
   const [resumePassword, setResumePassword] = useState("");
-  const [uploadForm, setUploadForm] = useState<CloudFormState>(() => createDefaultCloudForm("s3"));
+  const [uploadForm, setUploadForm] = useState<CloudFormState>(() => createDefaultCloudForm("gdrive"));
   const [relayResumeForm, setRelayResumeForm] = useState<CloudFormState>(() =>
-    createDefaultCloudForm("s3"),
+    createDefaultCloudForm("gdrive"),
   );
 
   const active = ACTIVE_STATUSES.includes(job.status);
@@ -433,6 +438,21 @@ export function ExecutionCard({
           </div>
         )}
 
+        {tickWarning && active && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-[11px] text-amber-200">
+            <span>Sandbox sync retry: {tickWarning}</span>
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/25"
+              >
+                <RefreshCw className="h-2.5 w-2.5" /> Retry sync
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Optional secret re-entry drawer for Relay/Password resume */}
         {showResumeForm && (
           <div className="space-y-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.04] p-3.5">
@@ -528,6 +548,11 @@ export function ExecutionCard({
               {!p?.isFolderResult && (
                 <form method="post" action={`/api/jobs/${job.id}/download`}>
                   <input type="hidden" name="apiKey" value={apiKey} />
+                  <input
+                    type="hidden"
+                    name="fallbackJob"
+                    value={JSON.stringify(toFallbackSnapshot(job))}
+                  />
                   <button
                     type="submit"
                     onClick={(e) => {
@@ -550,7 +575,7 @@ export function ExecutionCard({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.05] px-3.5 py-2 text-xs font-medium text-zinc-100 transition hover:bg-white/[0.1]"
               >
                 <CloudUpload className="h-3.5 w-3.5 text-sky-400" />
-                {showCloudUpload ? "Hide cloud upload" : "Send to S3 / R2 / Drive"}
+                {showCloudUpload ? "Hide cloud upload" : "Send to Google Drive / S3"}
               </button>
 
               <button
@@ -652,6 +677,17 @@ export function ExecutionCard({
           )}
 
           <div className="ml-auto flex items-center gap-1.5">
+            {onRefresh && job.sandboxId && active && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
+                title="Sync state directly from E2B sandbox now"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Sync
+              </button>
+            )}
             {totalVols > 1 && (
               <button
                 type="button"

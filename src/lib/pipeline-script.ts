@@ -58,6 +58,7 @@ SPEED_BPS=0
 TOTAL_VOLUMES=0
 
 rm -f "$W/state/pause_requested"
+echo $$ > "$W/state/worker.pid"
 echo running > "$W/status"
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
@@ -68,7 +69,7 @@ free_mb() {
 }
 
 scrub_secrets() {
-  rm -rf "$W/secrets" "$HOME/.config/rclone/rclone.conf" 2>/dev/null || true
+  rm -rf "$W/secrets" "$HOME/.config/rclone/rclone.conf" "$W/state"/gd_cookie_* 2>/dev/null || true
 }
 
 write_progress() {
@@ -198,6 +199,7 @@ PYEOF
 fail() {
   log "ERROR: $*"
   write_progress "failed"
+  rm -f "$W/state/worker.pid" 2>/dev/null || true
   echo failed > "$W/status"
   exit 1
 }
@@ -207,6 +209,7 @@ checkpoint_exit() {
   jobs -p | xargs -r kill -TERM 2>/dev/null || true
   wait 2>/dev/null || true
   rm -rf "$W/state/active"/* 2>/dev/null || true
+  rm -f "$W/state/worker.pid" 2>/dev/null || true
   sync 2>/dev/null || true
   write_progress "paused"
   echo paused_checkpoint > "$W/status"
@@ -364,7 +367,7 @@ relay_flush() { # force (0|1)
     fname=$(cat "$W/state/names/$vid" 2>/dev/null)
     [ -z "$fname" ] && continue
     fpath="$W/dl/$fname"
-    [ -f "$fpath" ] || continue
+    [ -e "$fpath" ] || continue
     pending+=("$vid")
   done
 
@@ -378,6 +381,8 @@ relay_flush() { # force (0|1)
   local rflags=(--stats 15s --stats-one-line --stats-log-level NOTICE --log-level NOTICE --retries 4 --low-level-retries 10 --transfers 3)
   if [ "$RELAY_MODE" = "s3" ]; then
     rflags+=(--s3-no-check-bucket --s3-upload-concurrency 4 --s3-chunk-size 32M)
+  elif [ "$RELAY_MODE" = "gdrive" ]; then
+    rflags+=(--drive-chunk-size 64M --fast-list)
   fi
 
   local ok_cnt=0
@@ -385,10 +390,23 @@ relay_flush() { # force (0|1)
     [ -f "$W/state/pause_requested" ] && break
     fname=$(cat "$W/state/names/$vid" 2>/dev/null)
     fpath="$W/dl/$fname"
-    [ -f "$fpath" ] || continue
+    [ -e "$fpath" ] || continue
+
+    # Folder item (e.g. from a shared Google Drive folder)
+    if [ -d "$fpath" ]; then
+      if "$RCLONE" move "$fpath" "$RELAY_TARGET" "\${rflags[@]}" --delete-empty-src-dirs 2>&1 | sed -u 's/^/  [relay] /'; then
+        rm -rf "$fpath"
+        touch "$W/state/relayed/$vid"
+        ok_cnt=$((ok_cnt + 1))
+        log "RELAY: Offloaded folder $fname -> cleared local disk (now $(free_mb) MB free)"
+      else
+        log "RELAY: WARNING — upload failed for folder $fname, keeping local copy for retry"
+      fi
+      continue
+    fi
 
     # Optionally extract standalone archives before relaying
-    if [ "$RELAY_EXTRACT_SINGLE" = "1" ] && ! echo "$fname" | grep -qiE '([.]part[0-9]+[.]rar|[.][r-z][0-9]{2,3}|[.]7z[.][0-9]{3}|[.]zip[.][0-9]{3}|[.][0-9]{3})$'; then
+    if [ "$RELAY_EXTRACT_SINGLE" = "1" ] && echo "$fname" | grep -qiE '[.](rar|7z)$' && ! echo "$fname" | grep -qiE '([.]part[0-9]+[.]rar|[.][r-z][0-9]{2,3}|[.]7z[.][0-9]{3}|[.]zip[.][0-9]{3}|[.][0-9]{3})$'; then
       local tmpext="$W/out/rel_$vid"
       mkdir -p "$tmpext"
       if extract_archive "$fpath" "$tmpext" "$W/state/7z_rel_$vid.err"; then
@@ -403,7 +421,13 @@ relay_flush() { # force (0|1)
       rm -rf "$tmpext"
     fi
 
-    if "$RCLONE" copyto "$fpath" "$RELAY_TARGET/$fname" "\${rflags[@]}" 2>&1 | sed -u 's/^/  [relay] /'; then
+    local target_file
+    if [[ "$RELAY_TARGET" == *: ]]; then
+      target_file="\${RELAY_TARGET}\${fname}"
+    else
+      target_file="\${RELAY_TARGET}/\${fname}"
+    fi
+    if "$RCLONE" copyto "$fpath" "$target_file" "\${rflags[@]}" 2>&1 | sed -u 's/^/  [relay] /'; then
       rm -f "$fpath"
       touch "$W/state/relayed/$vid"
       ok_cnt=$((ok_cnt + 1))
@@ -417,6 +441,399 @@ relay_flush() { # force (0|1)
   log "RELAY: Batch complete ($ok_cnt/\${#pending[@]} uploaded, $(free_mb) MB free)"
   write_progress "download"
   return 0
+}
+
+# ---------------------------------------------------------------- Google Drive helpers
+GDOWN=""
+install_gdown() {
+  if [ -n "$GDOWN" ] && [ -x "$GDOWN" ]; then return 0; fi
+  for c in "$HOME/.local/bin/gdown" "$(command -v gdown 2>/dev/null)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then GDOWN="$c"; return 0; fi
+  done
+  local lockdir="$W/state/gdown_install.lock"
+  while ! mkdir "$lockdir" 2>/dev/null; do sleep 1; done
+  for c in "$HOME/.local/bin/gdown" "$(command -v gdown 2>/dev/null)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then GDOWN="$c"; rmdir "$lockdir" 2>/dev/null || true; return 0; fi
+  done
+  log "Installing gdown for Google Drive direct transfer"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -m pip install --user -q --break-system-packages gdown >/dev/null 2>&1 \\
+      || python3 -m pip install --user -q gdown >/dev/null 2>&1 \\
+      || true
+  fi
+  for c in "$HOME/.local/bin/gdown" "$(command -v gdown 2>/dev/null)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+      GDOWN="$c"
+      log "gdown ready ($GDOWN)"
+      rmdir "$lockdir" 2>/dev/null || true
+      return 0
+    fi
+  done
+  rmdir "$lockdir" 2>/dev/null || true
+  return 1
+}
+
+parse_gdrive_url() { # url -> stdout "file\t<id>\t<rkey>" or "folder\t<id>\t<rkey>" or empty
+  if ! command -v python3 >/dev/null 2>&1; then return 0; fi
+  python3 - "$1" <<'PYEOF'
+import re, sys
+from urllib.parse import urlparse, parse_qs
+raw = sys.argv[1].strip()
+try:
+    u = urlparse(raw)
+except Exception:
+    sys.exit(0)
+host = (u.hostname or "").lower()
+if host not in ("drive.google.com", "drive.usercontent.google.com", "docs.google.com"):
+    sys.exit(0)
+qs = parse_qs(u.query)
+rkey = (qs.get("resourcekey") or [""])[0].strip()
+path = u.path or ""
+if host == "drive.google.com":
+    m = re.search(r"/drive(?:/u/\\d+)?(?:/mobile)?/folders/([A-Za-z0-9_-]{10,120})", path, re.I)
+    if m:
+        print(f"folder\\t{m.group(1)}\\t{rkey}")
+        sys.exit(0)
+    if re.match(r"^/(?:embeddedfolderview|folderview)$", path, re.I):
+        fid = (qs.get("id") or [""])[0].strip()
+        if re.match(r"^[A-Za-z0-9_-]{10,120}$", fid):
+            print(f"folder\\t{fid}\\t{rkey}")
+            sys.exit(0)
+    m = re.search(r"/file(?:/u/\\d+)?/d/([A-Za-z0-9_-]{10,120})", path, re.I)
+    if m:
+        print(f"file\\t{m.group(1)}\\t{rkey}")
+        sys.exit(0)
+if host == "drive.usercontent.google.com" or re.match(r"^/(?:u/\\d+/)?(?:uc|open|download)$", path, re.I):
+    fid = (qs.get("id") or [""])[0].strip()
+    if re.match(r"^[A-Za-z0-9_-]{10,120}$", fid):
+        print(f"file\\t{fid}\\t{rkey}")
+        sys.exit(0)
+PYEOF
+}
+
+extract_cd_filename() { # hdr_dump -> clean filename
+  local hf="$1"
+  [ -f "$hf" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$hf" <<'PYEOF'
+import os, re, sys
+from urllib.parse import unquote
+raw = open(sys.argv[1], "r", errors="replace").read()
+cds = re.findall(r"(?im)^content-disposition\\s*:\\s*(.+)$", raw)
+if not cds:
+    sys.exit(0)
+hdr = cds[-1].strip()
+name = ""
+m_star = re.search(r"filename\\*\\s*=\\s*(?:UTF-8''|utf-8'')?\\"?([^\\";\\r\\n]+)", hdr, re.I)
+if m_star:
+    name = unquote(m_star.group(1).strip().strip('"'))
+else:
+    m_plain = re.search(r"filename\\s*=\\s*\\"([^\\"]+)\\"", hdr, re.I) or re.search(r"filename\\s*=\\s*([^;\\r\\n]+)", hdr, re.I)
+    if m_plain:
+        name = m_plain.group(1).strip().strip('"')
+name = os.path.basename(name.replace("\\\\", "/")).strip()
+name = re.sub(r"[\\r\\n\\t\\x00/]", "_", name)
+name = re.sub(r"[^A-Za-z0-9._ -]+", "_", name).replace(" ", "_")
+name = re.sub(r"_+", "_", name).lstrip("._-")[:180]
+if name:
+    print(name)
+PYEOF
+  else
+    grep -i '^content-disposition:' "$hf" 2>/dev/null | tail -n1 | sed -nE 's/.*filename\\*?=(UTF-8'\'''\'')?"?([^";\\r\\n]+)"?.*/\\2/ip' | xargs -r basename | tr -cd 'A-Za-z0-9._-'
+  fi
+}
+
+parse_gdrive_confirm_html() { # html_file -> prints "ERROR:<msg>" OR "URL:<url>" OR ""
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$1" <<'PYEOF'
+import html, re, sys
+from urllib.parse import urlencode
+data = open(sys.argv[1], "r", errors="replace").read(262144)
+low = data.lower()
+if "too many users have viewed or downloaded" in low or "quota exceeded" in low:
+    print("ERROR:Google Drive download quota exceeded for this file. Connect a Google Drive OAuth token or copy the file to your own Drive.")
+    sys.exit(0)
+if "accounts.google.com/v3/signin" in low or "servicelogin" in low or "you need access" in low or "request access" in low:
+    print("ERROR:Google Drive file is private. Set sharing to 'Anyone with the link' or provide a Google Drive OAuth token.")
+    sys.exit(0)
+if "sorry, the file you have requested does not exist" in low or "page not found" in low:
+    print("ERROR:Google Drive file does not exist or was deleted (404).")
+    sys.exit(0)
+fm = re.search(r'<form[^>]*id=["\\']download-form["\\'][^>]*action=["\\']([^"\\']+)["\\'][^>]*>(.*?)</form>', data, re.I | re.S)
+if not fm:
+    fm = re.search(r'<form[^>]*action=["\\'](https://drive\\.usercontent\\.google\\.com/download[^"\\']*)["\\'][^>]*>(.*?)</form>', data, re.I | re.S)
+if fm:
+    action = html.unescape(fm.group(1))
+    body = fm.group(2)
+    params = []
+    for im in re.finditer(r'<input[^>]+type=["\\']hidden["\\'][^>]*>', body, re.I):
+        tag = im.group(0)
+        nm = re.search(r'name=["\\']([^"\\']+)["\\']', tag, re.I)
+        vm = re.search(r'value=["\\']([^"\\']*)["\\']', tag, re.I)
+        if nm:
+            params.append((html.unescape(nm.group(1)), html.unescape(vm.group(1) if vm else "")))
+    sep = "&" if "?" in action else "?"
+    print("URL:" + (action + sep + urlencode(params) if params else action))
+    sys.exit(0)
+PYEOF
+}
+
+unique_dl_name() { # preferred_name
+  local base="$1"
+  if [ ! -e "$W/dl/$base" ]; then
+    echo "$base"
+    return 0
+  fi
+  local stem ext n=2
+  if [[ "$base" == *.* ]]; then
+    stem="\${base%.*}"
+    ext=".\${base##*.}"
+  else
+    stem="$base"
+    ext=""
+  fi
+  while [ -e "$W/dl/\${stem}_\${n}\${ext}" ]; do n=$((n + 1)); done
+  echo "\${stem}_\${n}\${ext}"
+}
+
+download_gdrive_file() { # vid name url gid rkey
+  local vid="$1" name="$2" url="$3" gid="$4" rkey="$5"
+  local cookie="$W/state/gd_cookie_$vid.txt"
+  local hdr_dump="$W/state/hdr_$vid.txt"
+  local err_dump="$W/state/err_$vid.txt"
+  local part_path="$W/dl/\${vid}_gdrive.part"
+  local resolved_name="$name"
+  local rk_qs=""
+  [ -n "$rkey" ] && rk_qs="&resourcekey=$rkey"
+
+  log "GDRIVE [$vid] Fetching file ID $gid directly..."
+
+  # Path 1: Authenticated Google Drive REST API v3 when user supplied an OAuth access token
+  if [ -n "\${GDRIVE_ACCESS_TOKEN:-}" ]; then
+    local meta_json api_name
+    meta_json=$(curl -sfL --connect-timeout 20 \\
+      -H "Authorization: Bearer $GDRIVE_ACCESS_TOKEN" \\
+      "https://www.googleapis.com/drive/v3/files/\${gid}?fields=name,size,mimeType&supportsAllDrives=true" 2>/dev/null || true)
+    if [ -n "$meta_json" ] && command -v python3 >/dev/null 2>&1; then
+      api_name=$(python3 -c 'import json,os,re,sys; d=json.loads(sys.argv[1]); n=os.path.basename(d.get("name","")); n=re.sub(r"[^A-Za-z0-9._-]+","_",n).lstrip("._-")[:180]; print(n)' "$meta_json" 2>/dev/null || true)
+      [ -n "$api_name" ] && resolved_name="$api_name"
+    fi
+    local api_code
+    api_code=$(curl -L -sS -f -C - --connect-timeout 25 --speed-limit 1024 --speed-time 90 \\
+      -H "Authorization: Bearer $GDRIVE_ACCESS_TOKEN" \\
+      -D "$hdr_dump" -o "$part_path" -w "%{http_code}" \\
+      "https://www.googleapis.com/drive/v3/files/\${gid}?alt=media&supportsAllDrives=true&acknowledgeAbuse=true" 2>"$err_dump")
+    if [ "$?" -eq 0 ] && [ -s "$part_path" ]; then
+      local final_n
+      final_n=$(unique_dl_name "$resolved_name")
+      mv -f "$part_path" "$W/dl/$final_n"
+      local fsz
+      fsz=$(stat -c %s "$W/dl/$final_n" 2>/dev/null || echo 0)
+      echo "$final_n" > "$W/state/names/$vid"
+      echo "$fsz" > "$W/state/sizes/$vid"
+      touch "$W/state/done/$vid"
+      rm -f "$cookie" "$hdr_dump" "$err_dump" "$W/state/active/$vid"
+      local done_now
+      done_now=$(find "$W/state/done" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+      log "OK [$done_now/$TOTAL_VOLUMES] Saved $final_n via Drive API ($(human "$W/dl/$final_n"))"
+      return 0
+    fi
+    log "GDRIVE [$vid] Authenticated API attempt returned HTTP \${api_code:-000}; trying public direct endpoint..."
+    rm -f "$part_path"
+  fi
+
+  # Path 2: Direct drive.usercontent.google.com download (handles large-file confirm=t)
+  local dl_url="https://drive.usercontent.google.com/download?id=\${gid}&export=download&confirm=t\${rk_qs}"
+  local attempt=1 last_err="Google Drive download failed" backoff=5
+  while [ "$attempt" -le "$MAX_RETRIES" ]; do
+    [ -f "$W/state/pause_requested" ] && { rm -f "$W/state/active/$vid" "$cookie" "$hdr_dump" "$err_dump"; return 0; }
+    local http_code rc
+    http_code=$(curl -L -sS -f -C - --connect-timeout 25 --speed-limit 1024 --speed-time 90 \\
+      -c "$cookie" -b "$cookie" -D "$hdr_dump" \\
+      -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \\
+      -o "$part_path" -w "%{http_code}" "$dl_url" 2>"$err_dump")
+    rc=$?
+    if [ "$rc" -eq 33 ] || [ "$http_code" = "416" ]; then
+      rm -f "$part_path"
+      http_code=$(curl -L -sS -f --connect-timeout 25 --speed-limit 1024 --speed-time 90 \\
+        -c "$cookie" -b "$cookie" -D "$hdr_dump" \\
+        -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \\
+        -o "$part_path" -w "%{http_code}" "$dl_url" 2>"$err_dump")
+      rc=$?
+    fi
+
+    if [ "$rc" -eq 0 ] && [ -s "$part_path" ]; then
+      local head_txt
+      head_txt=$(head -c 512 "$part_path" 2>/dev/null | tr '\\0' ' ')
+      if echo "$head_txt" | grep -qiE '^[[:space:]]*(<!doctype[[:space:]]+html|<html\\b)'; then
+        local parsed_html
+        parsed_html=$(parse_gdrive_confirm_html "$part_path")
+        rm -f "$part_path"
+        if [[ "$parsed_html" == ERROR:* ]]; then
+          last_err="\${parsed_html#ERROR:}"
+          log "WARN [$vid] $last_err"
+          break
+        elif [[ "$parsed_html" == URL:* ]]; then
+          dl_url="\${parsed_html#URL:}"
+          log "GDRIVE [$vid] Bypassing virus-scan confirmation form..."
+          http_code=$(curl -L -sS -f --connect-timeout 25 --speed-limit 1024 --speed-time 90 \\
+            -c "$cookie" -b "$cookie" -D "$hdr_dump" \\
+            -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \\
+            -o "$part_path" -w "%{http_code}" "$dl_url" 2>"$err_dump")
+          rc=$?
+        fi
+      fi
+    fi
+
+    if [ "$rc" -eq 0 ] && [ -s "$part_path" ]; then
+      local cd_name
+      cd_name=$(extract_cd_filename "$hdr_dump")
+      if [ -n "$cd_name" ]; then resolved_name="$cd_name"; fi
+      local vmsg
+      if vmsg=$(validate_downloaded_file "$part_path" "$resolved_name"); then
+        local final_n
+        final_n=$(unique_dl_name "$resolved_name")
+        mv -f "$part_path" "$W/dl/$final_n"
+        local fsz
+        fsz=$(stat -c %s "$W/dl/$final_n" 2>/dev/null || echo 0)
+        echo "$final_n" > "$W/state/names/$vid"
+        echo "$fsz" > "$W/state/sizes/$vid"
+        touch "$W/state/done/$vid"
+        rm -f "$cookie" "$hdr_dump" "$err_dump" "$W/state/active/$vid"
+        local done_now
+        done_now=$(find "$W/state/done" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+        log "OK [$done_now/$TOTAL_VOLUMES] Saved $final_n from Google Drive ($(human "$W/dl/$final_n"))"
+        return 0
+      else
+        last_err="$vmsg"
+        rm -f "$part_path"
+        break
+      fi
+    else
+      local cerr
+      cerr=$(tail -n1 "$err_dump" 2>/dev/null | tr '\\t\\r\\n' ' ' | cut -c1-140)
+      last_err="Google Drive HTTP \${http_code:-000} (curl $rc)\${cerr:+: $cerr}"
+      log "WARN [$vid] $last_err (attempt $attempt/$MAX_RETRIES)"
+    fi
+    attempt=$((attempt + 1))
+    sleep "$backoff"
+    backoff=$((backoff * 2))
+    [ "$backoff" -gt 45 ] && backoff=45
+  done
+
+  # Path 3: Fallback to gdown if Google Drive returned an unrecognized confirmation wall
+  if [[ "$last_err" != *"quota exceeded"* ]] && [[ "$last_err" != *"is private"* ]] && [[ "$last_err" != *"does not exist"* ]]; then
+    if install_gdown; then
+      local gdir="$W/dl/_gd_$vid"
+      mkdir -p "$gdir"
+      log "GDRIVE [$vid] Retrying with gdown fallback..."
+      if (cd "$gdir" && "$GDOWN" --fuzzy --continue --id "$gid" >/dev/null 2>"$err_dump"); then
+        local gf
+        gf=$(find "$gdir" -maxdepth 1 -type f | head -n1)
+        if [ -n "$gf" ] && [ -s "$gf" ]; then
+          local gbase final_n fsz
+          gbase=$(basename "$gf" | tr ' ' '_' | tr -cd 'A-Za-z0-9._-')
+          [ -z "$gbase" ] && gbase="$resolved_name"
+          final_n=$(unique_dl_name "$gbase")
+          mv -f "$gf" "$W/dl/$final_n"
+          rm -rf "$gdir"
+          fsz=$(stat -c %s "$W/dl/$final_n" 2>/dev/null || echo 0)
+          echo "$final_n" > "$W/state/names/$vid"
+          echo "$fsz" > "$W/state/sizes/$vid"
+          touch "$W/state/done/$vid"
+          rm -f "$cookie" "$hdr_dump" "$err_dump" "$W/state/active/$vid"
+          local done_now
+          done_now=$(find "$W/state/done" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')
+          log "OK [$done_now/$TOTAL_VOLUMES] Saved $final_n via gdown ($(human "$W/dl/$final_n"))"
+          return 0
+        fi
+      else
+        local gerr
+        gerr=$(tail -n 2 "$err_dump" 2>/dev/null | tr '\\t\\r\\n' ' ' | cut -c1-160)
+        [ -n "$gerr" ] && last_err="gdown: $gerr"
+      fi
+      rm -rf "$gdir"
+    fi
+  fi
+
+  rm -f "$W/state/active/$vid" "$cookie" "$hdr_dump" "$err_dump" "$part_path"
+  printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$vid" "$name" "$url" "$last_err" "$attempt" > "$W/state/failed/$vid"
+  log "FAIL [$vid] $name: $last_err"
+  return 1
+}
+
+download_gdrive_folder() { # vid name url fid rkey
+  local vid="$1" name="$2" url="$3" fid="$4" rkey="$5"
+  local fdir="$W/dl/_gdf_$vid"
+  mkdir -p "$fdir"
+  log "GDRIVE [$vid] Fetching shared folder $fid directly..."
+  local ok=0 last_err="Could not download Google Drive folder"
+
+  if [ -n "\${GDRIVE_ACCESS_TOKEN:-}" ]; then
+    install_rclone
+    local tconf="$W/secrets/gd_src_$vid.conf"
+    cat > "$tconf" <<EOF
+[gdsrc]
+type = drive
+scope = drive.readonly
+root_folder_id = $fid
+token = {"access_token":"$GDRIVE_ACCESS_TOKEN","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}
+EOF
+    chmod 600 "$tconf"
+    if "$RCLONE" copy --config "$tconf" gdsrc: "$fdir" --transfers 4 --stats 15s --stats-one-line --stats-log-level NOTICE 2>&1 | sed -u 's/^/  [gdrive] /'; then
+      ok=1
+    fi
+    rm -f "$tconf"
+  fi
+
+  if [ "$ok" -ne 1 ] && install_gdown; then
+    local gerrf="$W/state/gerr_$vid.txt"
+    if "$GDOWN" --folder --remaining-ok --continue "https://drive.google.com/drive/folders/$fid" -O "$fdir" 2>&1 | tee "$gerrf" | sed -u 's/^/  [gdown] /'; then
+      ok=1
+    else
+      local cnt
+      cnt=$(find "$fdir" -type f 2>/dev/null | wc -l | tr -d ' ')
+      [ "$cnt" -gt 0 ] && ok=1
+      last_err=$(tail -n 3 "$gerrf" 2>/dev/null | tr '\\t\\r\\n' ' ' | cut -c1-180)
+    fi
+    rm -f "$gerrf"
+  fi
+
+  local fcnt
+  fcnt=$(find "$fdir" -type f 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$ok" -eq 1 ] && [ "$fcnt" -gt 0 ]; then
+    local fsz
+    fsz=$(du -sb "$fdir" 2>/dev/null | awk '{print $1+0}')
+    # If sandbox mode contains archive volumes inside the folder, flatten them into $W/dl so 7-Zip extracts sets together
+    if [ "$DELIVERY_MODE" != "relay" ]; then
+      local has_arch
+      has_arch=$(find "$fdir" -type f \\( -iname '*.rar' -o -iname '*.r00' -o -iname '*.7z' -o -iname '*.7z.001' -o -iname '*.zip.001' \\) | head -n1)
+      if [ -n "$has_arch" ]; then
+        while IFS= read -r af; do
+          local ab target_n
+          ab=$(basename "$af" | tr ' ' '_')
+          target_n=$(unique_dl_name "$ab")
+          mv -f "$af" "$W/dl/$target_n"
+        done < <(find "$fdir" -type f)
+        rm -rf "$fdir"
+        echo "" > "$W/state/names/$vid"
+      else
+        echo "_gdf_$vid" > "$W/state/names/$vid"
+      fi
+    else
+      echo "_gdf_$vid" > "$W/state/names/$vid"
+    fi
+    echo "$fsz" > "$W/state/sizes/$vid"
+    touch "$W/state/done/$vid"
+    rm -f "$W/state/active/$vid"
+    log "OK [$vid] Downloaded Google Drive folder ($fcnt file(s), $(awk -v b="$fsz" 'BEGIN{printf "%.1f MB", b/1048576}'))"
+    return 0
+  fi
+
+  rm -rf "$fdir" "$W/state/active/$vid"
+  printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$vid" "$name" "$url" "\${last_err:-Empty or private Google Drive folder}" "1" > "$W/state/failed/$vid"
+  log "FAIL [$vid] Google Drive folder $fid: $last_err"
+  return 1
 }
 
 # ---------------------------------------------------------------- Build curl auth headers
@@ -466,6 +883,21 @@ download_one_volume() { # vid name url
 
   rm -f "$W/state/failed/$vid"
   echo "$name" > "$W/state/active/$vid"
+
+  # Handle Google Drive direct file & shared folder URLs natively (bypasses virus-scan confirm HTML!)
+  local gd_info
+  gd_info=$(parse_gdrive_url "$url")
+  if [ -n "$gd_info" ]; then
+    local gd_kind gd_id gd_rkey
+    IFS=$'\\t' read -r gd_kind gd_id gd_rkey <<< "$gd_info"
+    if [ "$gd_kind" = "folder" ]; then
+      download_gdrive_folder "$vid" "$name" "$url" "$gd_id" "$gd_rkey"
+      return $?
+    elif [ "$gd_kind" = "file" ]; then
+      download_gdrive_file "$vid" "$name" "$url" "$gd_id" "$gd_rkey"
+      return $?
+    fi
+  fi
 
   local final_name="$name"
   local part_path="$W/dl/$name.part"
@@ -547,12 +979,9 @@ download_one_volume() { # vid name url
       # If URL was opaque (didn't have explicit part number), inspect Content-Disposition
       if ! echo "$name" | grep -qiE '([.]part[0-9]+[.]rar|[.][r-z][0-9]{2,3}|[.]7z[.][0-9]{3}|[.]zip[.][0-9]{3})$'; then
         local cd_name
-        cd_name=$(grep -i '^content-disposition:' "$hdr_dump" 2>/dev/null | tail -n1 | sed -nE 's/.*filename\\*?=(UTF-8'\'''\'')?"?([^";\\r\\n]+)"?.*/\\2/ip')
-        if [ -n "$cd_name" ]; then
-          cd_name=$(basename "$cd_name" | tr -cd 'A-Za-z0-9._-')
-          if [ -n "$cd_name" ] && [ ! -e "$W/dl/$cd_name" ]; then
-            final_name="$cd_name"
-          fi
+        cd_name=$(extract_cd_filename "$hdr_dump")
+        if [ -n "$cd_name" ] && [ ! -e "$W/dl/$cd_name" ]; then
+          final_name="$cd_name"
         fi
       fi
 
@@ -706,6 +1135,7 @@ handle_rar() {
     log "WARNING: $fail_cnt of $TOTAL_VOLUMES volume(s) failed ($done_cnt saved safely in sandbox)."
     log "Keeping sandbox checkpoint alive so you can retry failed parts or update expired URLs without re-downloading $done_cnt completed parts."
     write_progress "failed"
+    rm -f "$W/state/worker.pid" 2>/dev/null || true
     echo partial_failed > "$W/status"
     exit 2
   fi
@@ -719,6 +1149,7 @@ handle_rar() {
     echo "$RELAY_TARGET" > "$W/result.txt"
     echo "$relayed_cnt" > "$W/result_count.txt"
     scrub_secrets
+    rm -f "$W/state/worker.pid" 2>/dev/null || true
     write_progress "done"
     echo done_relayed > "$W/status"
     exit 0
@@ -739,17 +1170,10 @@ handle_rar() {
     \\) | sort -V
   )
 
-  if [ "\${#entry_archives[@]}" -eq 0 ]; then
-    # Fallback: maybe user downloaded a non-part1 archive only
-    local any_first
-    any_first=$(find "$W/dl" -maxdepth 1 -type f | sort -V | head -n1)
-    [ -n "$any_first" ] || fail "No archive files found in download directory"
-    log "WARN: No part1/.rar entry volume found; attempting extraction from $(basename "$any_first")"
-    entry_archives=("$any_first")
-  fi
-
-  log "Extracting \${#entry_archives[@]} archive set(s) with 7-Zip ($(free_mb) MB free disk)"
   local extracted_sets=0 arch abase errf target_dir
+  if [ "\${#entry_archives[@]}" -gt 0 ]; then
+    log "Extracting \${#entry_archives[@]} archive set(s) with 7-Zip ($(free_mb) MB free disk)"
+  fi
   for arch in "\${entry_archives[@]}"; do
     [ -f "$arch" ] || continue
     [ -f "$W/state/pause_requested" ] && checkpoint_exit
@@ -819,7 +1243,34 @@ handle_rar() {
     log "  freed archive volumes ($(free_mb) MB free disk)"
   done
 
-  log "All $extracted_sets archive set(s) extracted ($(human "$W/out"))"
+  if [ "$extracted_sets" -gt 0 ]; then
+    log "All $extracted_sets archive set(s) extracted ($(human "$W/out"))"
+  fi
+
+  # Move any remaining direct/non-archive files or Google Drive folders cleanly into $W/out
+  local extra_cnt=0 item ibase
+  shopt -s nullglob dotglob
+  for item in "$W/dl"/*; do
+    ibase=$(basename "$item")
+    case "$ibase" in
+      *.part|*.aria2) continue ;;
+    esac
+    if [[ "$ibase" == _gdf_* ]] && [ -d "$item" ]; then
+      for sub in "$item"/*; do
+        mv -f "$sub" "$W/out/" 2>/dev/null || true
+        extra_cnt=$((extra_cnt + 1))
+      done
+      rm -rf "$item"
+    else
+      mv -f "$item" "$W/out/" 2>/dev/null || true
+      extra_cnt=$((extra_cnt + 1))
+    fi
+  done
+  shopt -u nullglob dotglob
+  if [ "$extra_cnt" -gt 0 ]; then
+    log "Staged $extra_cnt direct file(s)/folder(s) without re-extraction ($(human "$W/out"))"
+  fi
+
   rm -rf "$W/dl"
 }
 
@@ -1024,12 +1475,15 @@ finalize() {
     local rflags=(--stats 15s --stats-one-line --stats-log-level NOTICE --log-level NOTICE --retries 4 --transfers 4)
     if [ "$RELAY_MODE" = "s3" ]; then
       rflags+=(--s3-no-check-bucket --s3-upload-concurrency 4 --s3-chunk-size 32M)
+    elif [ "$RELAY_MODE" = "gdrive" ]; then
+      rflags+=(--drive-chunk-size 64M --fast-list)
     fi
     "$RCLONE" move "$dir" "$RELAY_TARGET" "\${rflags[@]}" 2>&1 | sed -u 's/^/  [relay] /'
     [ "\${PIPESTATUS[0]}" -eq 0 ] || fail "Cloud Relay upload failed for extracted torrent files"
     echo "$RELAY_TARGET" > "$W/result.txt"
     touch "$W/state/relayed/v0001"
     scrub_secrets
+    rm -f "$W/state/worker.pid" 2>/dev/null || true
     write_progress "done"
     echo done_relayed > "$W/status"
     exit 0
@@ -1063,6 +1517,7 @@ finalize() {
   echo "$result" > "$W/result.txt"
   log "Final artifact ready: $(basename "$result") ($(human "$result"), $count file(s))"
   scrub_secrets
+  rm -f "$W/state/worker.pid" 2>/dev/null || true
   write_progress "done"
   echo done > "$W/status"
 }

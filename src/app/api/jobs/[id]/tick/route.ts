@@ -1,21 +1,24 @@
-import { getJob, serializeClientJob } from "@/db/store";
+import { getJob, getOrRehydrateJob, serializeClientJob } from "@/db/store";
+import type { JobFallbackSnapshot } from "@/lib/client-types";
 import { friendlyError, isJobTrackedLocally, tickJob } from "@/lib/runner";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 /**
- * Serverless-friendly heartbeat endpoint: when deployed on platforms like Vercel where
- * background promises may freeze after response return, the active browser UI posts
- * periodically with the in-memory apiKey so logs, progress telemetry, and 1-hour
- * pause/resume cycling continue smoothly.
+ * Serverless-friendly heartbeat endpoint: works across cold/multi-instance Vercel Lambdas
+ * even without Postgres by rehydrating the non-secret fallback snapshot when needed, then
+ * connecting directly to the live E2B sandbox via the caller's in-memory API key.
  */
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
-  const body = (await req.json().catch(() => ({}))) as { apiKey?: string };
+  const body = (await req.json().catch(() => ({}))) as {
+    apiKey?: string;
+    fallbackJob?: Partial<JobFallbackSnapshot> | null;
+  };
   const apiKey = (body.apiKey ?? "").trim();
 
-  const before = await getJob(id);
+  const before = await getOrRehydrateJob(id, body.fallbackJob);
   if (!before) return Response.json({ error: "Not found" }, { status: 404 });
 
   if (apiKey && !isJobTrackedLocally(id)) {
@@ -32,6 +35,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     }
   }
 
-  const after = (await getJob(id)) ?? before;
-  return Response.json({ job: serializeClientJob(after, isJobTrackedLocally(id)) });
+  const afterRow = (await getJob(id)) ?? before;
+  return Response.json({ job: serializeClientJob(afterRow, isJobTrackedLocally(id)) });
 }

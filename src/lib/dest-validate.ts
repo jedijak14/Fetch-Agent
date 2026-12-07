@@ -1,4 +1,5 @@
-import type { CloudDestination } from "./client-types";
+import type { CloudDestination } from "./client-types.ts";
+import { normalizeGoogleDriveToken, validateServiceAccountJson } from "./gdrive.ts";
 
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 
@@ -11,7 +12,7 @@ export function validateCloudDestination(
     if (opts.allowPut === false) {
       return {
         ok: false,
-        error: "Cloud Relay requires S3/R2/B2 or an rclone remote (HTTP PUT only supports a single file).",
+        error: "Cloud Relay requires Google Drive, S3/R2/B2, or an rclone remote (HTTP PUT only supports a single file).",
       };
     }
     const url = str(raw.url);
@@ -27,6 +28,46 @@ export function validateCloudDestination(
         mode: "put",
         url,
         headers: typeof raw.headers === "string" ? raw.headers : "",
+      },
+    };
+  }
+
+  if (mode === "gdrive") {
+    const authMode = str(raw.authMode) === "service_account" ? "service_account" : "oauth";
+    const folder = str(raw.folder);
+    const teamDriveId = str(raw.teamDriveId);
+    if (authMode === "service_account") {
+      const saRaw = typeof raw.serviceAccountJson === "string" ? raw.serviceAccountJson : "";
+      const checked = validateServiceAccountJson(saRaw);
+      if (!checked.ok) return checked;
+      return {
+        ok: true,
+        dest: {
+          mode: "gdrive",
+          authMode: "service_account",
+          token: "",
+          clientId: "",
+          clientSecret: "",
+          serviceAccountJson: checked.json,
+          folder,
+          teamDriveId,
+        },
+      };
+    }
+    const tokenRaw = typeof raw.token === "string" ? raw.token : "";
+    const checked = normalizeGoogleDriveToken(tokenRaw);
+    if (!checked.ok) return checked;
+    return {
+      ok: true,
+      dest: {
+        mode: "gdrive",
+        authMode: "oauth",
+        token: checked.tokenJson,
+        clientId: str(raw.clientId),
+        clientSecret: str(raw.clientSecret),
+        serviceAccountJson: "",
+        folder,
+        teamDriveId,
       },
     };
   }
@@ -65,5 +106,5 @@ export function validateCloudDestination(
     return { ok: true, dest: { mode: "rclone", config, dest: target } };
   }
 
-  return { ok: false, error: "Choose an upload URL, S3/R2 bucket, or rclone remote." };
+  return { ok: false, error: "Choose Google Drive, S3/R2/B2, an rclone remote, or an upload URL." };
 }

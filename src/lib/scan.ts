@@ -1,4 +1,5 @@
 import * as cheerio from "cheerio";
+import { parseGoogleDriveUrl } from "./gdrive";
 import { fetchPage } from "./safe-fetch";
 import {
   ARCHIVE_EXT_RE,
@@ -142,6 +143,12 @@ export function extractLinksFromHtml(
   )) {
     add(decodeRaw(m[0]), "");
   }
+  // Google Drive file & folder links embedded in pages/scripts/plain text
+  for (const m of html.matchAll(
+    /https?:\/\/(?:drive\.google\.com\/(?:file(?:\/u\/\d+)?\/d\/[A-Za-z0-9_-]{10,}|drive(?:\/u\/\d+)?\/folders\/[A-Za-z0-9_-]{10,}|(?:u\/\d+\/)?(?:uc|open)\?[^\s"'<>\\]*id=[A-Za-z0-9_-]{10,})|drive\.usercontent\.google\.com\/download\?[^\s"'<>\\]*id=[A-Za-z0-9_-]{10,}|docs\.google\.com\/uc\?[^\s"'<>\\]*id=[A-Za-z0-9_-]{10,})[^\s"'<>\\]*/gi,
+  )) {
+    add(decodeRaw(m[0]), "");
+  }
 
   return { links: [...found.values()], title, base };
 }
@@ -157,6 +164,115 @@ function looksLikeFile(url: string): boolean {
 
 export async function scanSite(rawUrl: string, deep: boolean): Promise<ScanResult> {
   const warnings: string[] = [];
+
+  // Special-case direct Google Drive file & shared folder URLs
+  const gd = parseGoogleDriveUrl(rawUrl);
+  if (gd) {
+    if (gd.kind === "file") {
+      let fileTitle = `gdrive_${gd.id.slice(0, 12)}`;
+      try {
+        const probe = await fetchPage(gd.canonicalUrl, { maxBytes: 512 * 1024, timeoutMs: 10_000 });
+        const $ = cheerio.load(probe.body);
+        const rawTitle = $("title").first().text().replace(/\s*-\s*Google Drive\s*$/i, "").trim();
+        if (rawTitle && !/google drive|meet google|sign in|virus scan/i.test(rawTitle)) {
+          fileTitle = rawTitle;
+        }
+      } catch {
+        /* sandbox will still resolve real filename from Content-Disposition */
+      }
+      const item: FoundLink = {
+        url: rawUrl.trim(),
+        text: fileTitle,
+        name: fileTitle,
+        kind: "rar",
+        sourcePage: rawUrl.trim(),
+      };
+      return {
+        pageUrl: rawUrl.trim(),
+        title: `${fileTitle} (Google Drive)`,
+        pagesScanned: 1,
+        links: [item],
+        archiveSets: groupArchiveSets([item]),
+        warnings: [],
+      };
+    }
+
+    // Shared folder: try public embeddedfolderview first to enumerate individual files
+    const rk = gd.resourceKey ? `&resourcekey=${encodeURIComponent(gd.resourceKey)}` : "";
+    const embedUrl = `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(gd.id)}${rk}#list`;
+    const folderItems = new Map<string, FoundLink>();
+    let folderTitle = `Google Drive folder (${gd.id.slice(0, 10)}…)`;
+    try {
+      const embed = await fetchPage(embedUrl, { maxBytes: 4 * 1024 * 1024, timeoutMs: 15_000 });
+      const $ = cheerio.load(embed.body);
+      const t = $("title").first().text().trim();
+      if (t && !/error|sign in|google drive/i.test(t)) folderTitle = t;
+
+      $("a[href]").each((_, el) => {
+        const href = $(el).attr("href") ?? "";
+        const ref = parseGoogleDriveUrl(href);
+        if (!ref || ref.id === gd.id) return;
+        const label =
+          $(el).find(".flip-entry-title").text().trim() ||
+          $(el).text().replace(/\s+/g, " ").trim() ||
+          `gdrive_${ref.id.slice(0, 12)}`;
+        if (!folderItems.has(ref.id)) {
+          folderItems.set(ref.id, {
+            url: href,
+            text: label,
+            name: label,
+            kind: "rar",
+            sourcePage: rawUrl.trim(),
+          });
+        }
+      });
+    } catch {
+      /* fall back to direct folder item below */
+    }
+
+    if (folderItems.size > 0) {
+      const listed = [...folderItems.values()].sort((a, b) => naturalCompare(a.name, b.name));
+      const sets = groupArchiveSets(listed);
+      for (const set of sets) {
+        if (set.missingParts.length > 0) {
+          warnings.push(
+            `Archive set "${set.displayName}" may be missing part(s): ${set.missingParts.slice(0, 6).join(", ")}${
+              set.missingParts.length > 6 ? ` (+${set.missingParts.length - 6} more)` : ""
+            }.`,
+          );
+        }
+      }
+      return {
+        pageUrl: rawUrl.trim(),
+        title: folderTitle,
+        pagesScanned: 1,
+        links: listed,
+        archiveSets: sets,
+        warnings,
+      };
+    }
+
+    // Fallback: pass folder URL straight to E2B sandbox (gdown / rclone handles large/private folders)
+    const fallbackItem: FoundLink = {
+      url: rawUrl.trim(),
+      text: folderTitle,
+      name: `gdrive_folder_${gd.id.slice(0, 12)}`,
+      kind: "rar",
+      sourcePage: rawUrl.trim(),
+    };
+    warnings.push(
+      "Could not list individual files without auth — queued the whole Google Drive folder to download directly inside the E2B sandbox (gdown / rclone).",
+    );
+    return {
+      pageUrl: rawUrl.trim(),
+      title: folderTitle,
+      pagesScanned: 1,
+      links: [fallbackItem],
+      archiveSets: groupArchiveSets([fallbackItem]),
+      warnings,
+    };
+  }
+
   const first = await fetchPage(rawUrl, { maxBytes: 8 * 1024 * 1024, timeoutMs: 20_000 });
   const root = extractLinksFromHtml(first.body, first.url);
   const all = new Map<string, FoundLink>();

@@ -1,5 +1,5 @@
-import { getJob } from "@/db/store";
-import { parseJsonSafe, type JobProgress } from "@/lib/client-types";
+import { getOrRehydrateJob } from "@/db/store";
+import { parseJsonSafe, type JobFallbackSnapshot, type JobProgress } from "@/lib/client-types";
 import { connectResilient, friendlyError } from "@/lib/runner";
 
 export const dynamic = "force-dynamic";
@@ -19,7 +19,13 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     typeof form?.get("apiKey") === "string" ? (form.get("apiKey") as string).trim() : "";
   if (!apiKey) return page("Your E2B API key is required to connect to the sandbox.", 400);
 
-  const job = await getJob(id);
+  const rawFallback = form?.get("fallbackJob");
+  const fallback =
+    typeof rawFallback === "string"
+      ? parseJsonSafe<Partial<JobFallbackSnapshot>>(rawFallback)
+      : null;
+
+  const job = await getOrRehydrateJob(id, fallback);
   if (
     !job ||
     !job.sandboxId ||

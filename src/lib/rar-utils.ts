@@ -1,9 +1,14 @@
+import { parseGoogleDriveUrl } from "./gdrive.ts";
+
 export type ArchiveFormat =
   | "part-rar"
   | "classic-rar"
   | "split-7z"
   | "split-zip"
   | "split-num"
+  | "gdrive"
+  | "gdrive-folder"
+  | "direct-file"
   | "single";
 
 export type VolumeInfo = {
@@ -63,6 +68,9 @@ export const TORRENT_EXT_RE = /\.torrent(?:$|[?#&])/i;
 
 export const SPLIT_NUM_RE = /\.\d{3}(?:$|[?#&])/;
 
+export const DIRECT_FILE_EXT_RE =
+  /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|tar\.bz2|tbz2|tar\.zst|tar|gz|bz2|xz|zst|iso|img|dmg|pkg|apk|xapk|ipa|exe|msi|deb|rpm|appimage|bin|cue|nsp|xci|chd|mp4|mkv|webm|mov|avi|mp3|flac|wav|ogg|m4a|pdf|epub|parquet|csv|sql|bak)(?:$|[?#&])/i;
+
 export function isHttpUrl(raw: string): boolean {
   try {
     const p = new URL(raw).protocol;
@@ -82,6 +90,7 @@ export function isTorrentUrl(raw: string): boolean {
 
 export function isArchiveUrl(raw: string, textHint = ""): boolean {
   if (!isHttpUrl(raw)) return false;
+  if (parseGoogleDriveUrl(raw) !== null) return true;
   if (ARCHIVE_EXT_RE.test(raw)) return true;
   try {
     const u = new URL(raw);
@@ -93,6 +102,22 @@ export function isArchiveUrl(raw: string, textHint = ""): boolean {
     return false;
   }
   if (/\.(?:rar|r\d{2,3}|7z(?:\.\d{3})?|part\d+\.rar)\b/i.test(textHint)) return true;
+  return false;
+}
+
+export function isDirectFileUrl(raw: string): boolean {
+  if (!isHttpUrl(raw)) return false;
+  if (parseGoogleDriveUrl(raw) !== null) return true;
+  if (ARCHIVE_EXT_RE.test(raw) || DIRECT_FILE_EXT_RE.test(raw)) return true;
+  try {
+    const u = new URL(raw);
+    for (const key of ["file", "filename", "name", "f"]) {
+      const v = u.searchParams.get(key);
+      if (v && (ARCHIVE_EXT_RE.test(v) || DIRECT_FILE_EXT_RE.test(v))) return true;
+    }
+  } catch {
+    return false;
+  }
   return false;
 }
 
@@ -116,6 +141,21 @@ export function safeName(input: string, fallback = "download"): string {
 }
 
 export function extractFilenameFromUrl(url: string, fallbackText = ""): string {
+  const gd = parseGoogleDriveUrl(url);
+  if (gd) {
+    if (fallbackText) {
+      const cleaned = fallbackText.replace(/\s+/g, " ").trim();
+      const archiveMatch = cleaned.match(
+        /([A-Za-z0-9][A-Za-z0-9._ -]{0,140}?\.(?:part\d+\.rar|rar|r\d{2,3}|[s-z]\d{2}|7z(?:\.\d{3})?|zip(?:\.\d{3})?|z\d{2}|tar\.gz|tgz|tar\.xz|iso|img|mp4|mkv|pdf|apk|exe|dmg|bin))/i,
+      );
+      if (archiveMatch) return archiveMatch[1].trim();
+      if (cleaned && !/^https?:\/\//i.test(cleaned) && !/^(download|google drive|gdrive|mirror|link)$/i.test(cleaned)) {
+        return cleaned.slice(0, 120);
+      }
+    }
+    const shortId = gd.id.slice(0, 12);
+    return gd.kind === "folder" ? `gdrive_folder_${shortId}` : `gdrive_${shortId}`;
+  }
   try {
     const u = new URL(url);
     for (const key of ["file", "filename", "name", "f", "download"]) {
@@ -125,7 +165,12 @@ export function extractFilenameFromUrl(url: string, fallbackText = ""): string {
     const segments = u.pathname.split("/").filter(Boolean);
     for (let i = segments.length - 1; i >= 0; i--) {
       const seg = safeDecode(segments[i]);
-      if (ARCHIVE_EXT_RE.test(seg) || TORRENT_EXT_RE.test(seg) || SPLIT_NUM_RE.test(seg)) {
+      if (
+        ARCHIVE_EXT_RE.test(seg) ||
+        TORRENT_EXT_RE.test(seg) ||
+        SPLIT_NUM_RE.test(seg) ||
+        DIRECT_FILE_EXT_RE.test(seg)
+      ) {
         return seg;
       }
     }
@@ -290,8 +335,21 @@ export function groupArchiveSets<T extends ArchiveLinkLike>(links: T[]): Archive
   // First detect stems that have classic secondary volumes (.r00, .s00...)
   const classicStems = new Set<string>();
   const parsed = links.map((item) => {
+    const gd = parseGoogleDriveUrl(item.url);
     const info = parseVolumeInfo(item.name || extractFilenameFromUrl(item.url, item.text));
     if (info.format === "classic-rar") classicStems.add(info.stem.toLowerCase());
+    if (gd && info.format === "single" && !info.extension) {
+      return {
+        item,
+        info: {
+          ...info,
+          format: (gd.kind === "folder" ? "gdrive-folder" : "gdrive") as ArchiveFormat,
+        },
+      };
+    }
+    if (info.format === "single" && !info.extension && DIRECT_FILE_EXT_RE.test(item.name || item.url)) {
+      return { item, info: { ...info, format: "direct-file" as ArchiveFormat } };
+    }
     return { item, info };
   });
 
@@ -301,8 +359,12 @@ export function groupArchiveSets<T extends ArchiveLinkLike>(links: T[]): Archive
     if (format === "single" && entry.info.extension.toLowerCase() === ".rar" && classicStems.has(stemKey)) {
       format = "classic-rar";
     }
-    const key =
-      format === "single" ? `single:${stemKey}:${entry.item.url}` : `${format}:${stemKey}`;
+    const isStandalone =
+      format === "single" ||
+      format === "gdrive" ||
+      format === "gdrive-folder" ||
+      format === "direct-file";
+    const key = isStandalone ? `${format}:${stemKey}:${entry.item.url}` : `${format}:${stemKey}`;
     let bucket = buckets.get(key);
     if (!bucket) {
       bucket = { stem: entry.info.stem, format, entries: [] };
@@ -320,7 +382,12 @@ export function groupArchiveSets<T extends ArchiveLinkLike>(links: T[]): Archive
       return naturalCompare(a.item.name, c.item.name);
     });
 
-    const isMultiPart = b.format !== "single" || b.entries.length > 1;
+    const isStandalone =
+      b.format === "single" ||
+      b.format === "gdrive" ||
+      b.format === "gdrive-folder" ||
+      b.format === "direct-file";
+    const isMultiPart = !isStandalone || b.entries.length > 1;
     const nums = b.entries
       .map((e) => e.info.partNumber)
       .filter((n): n is number => n !== null);
@@ -349,7 +416,7 @@ export function groupArchiveSets<T extends ArchiveLinkLike>(links: T[]): Archive
     }
 
     const hasFirstVolume =
-      b.format === "single"
+      isStandalone
         ? true
         : b.format === "classic-rar"
           ? uniqueNums.has(0)
@@ -358,7 +425,7 @@ export function groupArchiveSets<T extends ArchiveLinkLike>(links: T[]): Archive
     sets.push({
       id,
       stem: b.stem,
-      displayName: b.format === "single" ? b.entries[0].item.name : b.stem,
+      displayName: isStandalone ? b.entries[0].item.name : b.stem,
       format: b.format,
       items: b.entries.map((e) => e.item),
       isMultiPart,
@@ -413,7 +480,7 @@ export function parseBulkLinks(rawText: string): ParsedBulkResult {
       magnets.push({ url, name: magnetDisplayName(url) });
     } else if (isTorrentUrl(url)) {
       torrents.push({ url, name: extractFilenameFromUrl(url) });
-    } else if (isArchiveUrl(url) || SPLIT_NUM_RE.test(url)) {
+    } else if (isDirectFileUrl(url) || SPLIT_NUM_RE.test(url)) {
       rars.push({ url, name: extractFilenameFromUrl(url) });
     } else if (isHttpUrl(url)) {
       pages.push({ url, name: extractFilenameFromUrl(url) });
@@ -443,18 +510,34 @@ export function buildManifestEntries(
   }
 
   const rawEntries = uniqueUrls.map((url, idx) => {
+    const gd = parseGoogleDriveUrl(url);
     const hint = nameHints?.[url] ?? "";
     const extracted = extractFilenameFromUrl(url, hint);
+    if (gd) {
+      const fallback = gd.kind === "folder" ? `gdrive_folder_${gd.id.slice(0, 12)}` : `gdrive_${gd.id.slice(0, 12)}`;
+      const name = safeName(extracted, fallback);
+      const info = parseVolumeInfo(name);
+      const format: ArchiveFormat =
+        gd.kind === "folder"
+          ? "gdrive-folder"
+          : info.format !== "single" || info.extension
+            ? info.format
+            : "gdrive";
+      return { url, name, info: { ...info, format } };
+    }
     let name = safeName(extracted, `volume_${String(idx + 1).padStart(4, "0")}.rar`);
     if (
-      !/\.(?:rar|r\d{2,3}|[s-z]\d{2}|7z(?:\.\d{3,4})?|zip(?:\.\d{3,4})?|z\d{2}|\d{3})$/i.test(
-        name,
-      )
+      !/\.(?:rar|r\d{2,3}|[s-z]\d{2}|7z(?:\.\d{3,4})?|zip(?:\.\d{3,4})?|z\d{2}|\d{3})$/i.test(name) &&
+      !DIRECT_FILE_EXT_RE.test(name)
     ) {
       name += ".rar";
     }
     const info = parseVolumeInfo(name);
-    return { url, name, info };
+    const format: ArchiveFormat =
+      info.format === "single" && !info.extension && DIRECT_FILE_EXT_RE.test(name)
+        ? "direct-file"
+        : info.format;
+    return { url, name, info: { ...info, format } };
   });
 
   // Sort naturally by stem then part number so downloads proceed in order

@@ -1,11 +1,34 @@
 "use client";
 
-import { ExternalLink, HardDrive, Infinity as InfinityIcon, KeyRound, ShieldCheck, X } from "lucide-react";
+import { useState } from "react";
+import {
+  CheckCircle2,
+  ExternalLink,
+  HardDrive,
+  Infinity as InfinityIcon,
+  KeyRound,
+  Loader2,
+  PlugZap,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 
 export type AgentDefaults = {
   endlessMode: boolean;
   windowMinutes: number;
   concurrency: number;
+};
+
+export type LiveSandboxItem = {
+  sandboxId: string;
+  state: "running" | "paused";
+  label: string;
+  jobId: string | null;
+  startedAt: string;
+  endAt: string;
+  cpuCount: number;
+  memoryMB: number;
 };
 
 export function SettingsModal({
@@ -18,6 +41,7 @@ export function SettingsModal({
   defaults,
   setDefaults,
   storageBackend,
+  onAttachSandbox,
 }: {
   open: boolean;
   onClose: () => void;
@@ -28,8 +52,62 @@ export function SettingsModal({
   defaults: AgentDefaults;
   setDefaults: (d: AgentDefaults) => void;
   storageBackend: "postgres" | "local" | null;
+  onAttachSandbox?: (sandboxId: string) => Promise<void>;
 }) {
+  const [testing, setTesting] = useState(false);
+  const [testError, setTestError] = useState<string | null>(null);
+  const [testOk, setTestOk] = useState(false);
+  const [sandboxes, setSandboxes] = useState<LiveSandboxItem[]>([]);
+  const [manualId, setManualId] = useState("");
+  const [attachingId, setAttachingId] = useState<string | null>(null);
+
   if (!open) return null;
+
+  async function testAndList() {
+    if (!apiKey.trim()) {
+      setTestError("Paste your E2B API key first.");
+      return;
+    }
+    setTesting(true);
+    setTestError(null);
+    setTestOk(false);
+    try {
+      const res = await fetch("/api/sandboxes", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ apiKey: apiKey.trim() }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        sandboxes?: LiveSandboxItem[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setTestError(data.error ?? "Failed to connect to E2B.");
+        return;
+      }
+      setTestOk(true);
+      setSandboxes(data.sandboxes ?? []);
+    } catch {
+      setTestError("Network error talking to Fetch-Agent server.");
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  async function handleAttach(id: string) {
+    if (!onAttachSandbox || !id.trim()) return;
+    setAttachingId(id.trim());
+    setTestError(null);
+    try {
+      await onAttachSandbox(id.trim());
+      onClose();
+    } catch (e) {
+      setTestError(e instanceof Error ? e.message : "Could not attach to that sandbox.");
+    } finally {
+      setAttachingId(null);
+    }
+  }
 
   return (
     <div
@@ -41,10 +119,10 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-2xl border border-white/10 bg-[#121216] p-6 shadow-2xl">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-white/10 bg-[#121216] p-6 shadow-2xl">
         <div className="flex items-start justify-between gap-4 border-b border-white/[0.07] pb-4">
           <div>
-            <h2 className="text-base font-semibold text-zinc-100">Sandbox & Runtime Settings</h2>
+            <h2 className="text-base font-semibold text-zinc-100">Sandbox &amp; Runtime Settings</h2>
             <p className="mt-0.5 text-xs text-zinc-400">
               Bring your own E2B key. Credentials never touch disk or database storage.
             </p>
@@ -75,15 +153,29 @@ export function SettingsModal({
                 Get key <ExternalLink className="h-3 w-3" />
               </a>
             </div>
-            <input
-              id="settings-e2b-key"
-              type="password"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="e2b_…"
-              autoComplete="off"
-              className="w-full rounded-lg border border-white/10 bg-[#09090b] px-3 py-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500/60 focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
-            />
+            <div className="flex gap-2">
+              <input
+                id="settings-e2b-key"
+                type="password"
+                value={apiKey}
+                onChange={(e) => {
+                  setApiKey(e.target.value);
+                  setTestOk(false);
+                }}
+                placeholder="e2b_…"
+                autoComplete="off"
+                className="flex-1 rounded-lg border border-white/10 bg-[#09090b] px-3 py-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500/60 focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
+              />
+              <button
+                type="button"
+                onClick={testAndList}
+                disabled={testing || !apiKey.trim()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.1] disabled:opacity-40"
+              >
+                {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                Test &amp; Sync
+              </button>
+            </div>
             <label className="mt-2 flex cursor-pointer items-center gap-2 text-xs text-zinc-400">
               <input
                 type="checkbox"
@@ -93,6 +185,77 @@ export function SettingsModal({
               />
               Keep in browser <code className="font-mono text-[11px] text-zinc-300">sessionStorage</code> for this tab only
             </label>
+
+            {testError && (
+              <p className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+                {testError}
+              </p>
+            )}
+
+            {testOk && (
+              <div className="mt-2.5 space-y-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.05] p-3">
+                <p className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-300">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  E2B key verified · {sandboxes.length} Fetch-Agent sandbox{sandboxes.length === 1 ? "" : "es"} found
+                </p>
+                {sandboxes.length > 0 && (
+                  <div className="max-h-36 space-y-1.5 overflow-y-auto">
+                    {sandboxes.map((s) => (
+                      <div
+                        key={s.sandboxId}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#09090b]/80 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-medium text-zinc-200">{s.label}</p>
+                          <p className="truncate font-mono text-[10px] text-zinc-500">
+                            {s.sandboxId} ·{" "}
+                            <span className={s.state === "running" ? "text-emerald-400" : "text-amber-400"}>
+                              {s.state}
+                            </span>
+                          </p>
+                        </div>
+                        {onAttachSandbox && (
+                          <button
+                            type="button"
+                            disabled={attachingId !== null}
+                            onClick={() => handleAttach(s.sandboxId)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-1 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40"
+                          >
+                            {attachingId === s.sandboxId ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <PlugZap className="h-3 w-3" />
+                            )}
+                            Attach
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {onAttachSandbox && apiKey.trim() && (
+              <div className="mt-2.5 flex gap-2">
+                <input
+                  type="text"
+                  value={manualId}
+                  onChange={(e) => setManualId(e.target.value)}
+                  placeholder="Reconnect by E2B sandbox ID (or use /attach <id>)"
+                  autoComplete="off"
+                  className="flex-1 rounded-lg border border-white/[0.08] bg-[#09090b] px-2.5 py-1.5 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-500/50 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={!manualId.trim() || attachingId !== null}
+                  onClick={() => handleAttach(manualId)}
+                  className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-white/[0.09] disabled:opacity-40"
+                >
+                  {attachingId === manualId.trim() ? "…" : "Attach"}
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
@@ -115,7 +278,7 @@ export function SettingsModal({
             </div>
             <div>
               <label htmlFor="settings-conc" className="mb-1.5 block text-xs font-medium text-zinc-300">
-                Parallel RAR Downloads
+                Parallel Downloads
               </label>
               <select
                 id="settings-conc"
@@ -154,12 +317,11 @@ export function SettingsModal({
           <div className="space-y-2 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5 text-[11px] text-zinc-400">
             <p className="flex items-center gap-1.5 font-medium text-zinc-200">
               <HardDrive className="h-3.5 w-3.5 text-zinc-400" />
-              Handling 100GB+ archives (disk ceiling note)
+              Handling 100GB+ archives &amp; Google Drive
             </p>
             <p className="leading-relaxed">
-              Standard E2B sandboxes include 10–25 GiB disk (Hobby) / 20–50 GiB (Pro). Endless Mode removes the{" "}
-              <span className="text-zinc-200">time limit</span>; for archives larger than sandbox disk, choose{" "}
-              <span className="text-zinc-200">Cloud Relay</span> in the execution plan so completed volumes stream straight to S3/R2/Drive and reclaim disk automatically.
+              Standard E2B sandboxes include 10–25 GiB disk (Hobby) / 20–50 GiB (Pro). Paste public Google Drive file or folder links directly to download (large-file virus-scan bypass included), or pick{" "}
+              <span className="text-zinc-200">Cloud Relay → Google Drive / S3 / R2</span> so completed files stream straight to cloud storage and clear disk automatically.
             </p>
           </div>
 
@@ -168,7 +330,11 @@ export function SettingsModal({
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
               Session store:{" "}
               <span className="font-mono text-zinc-300">
-                {storageBackend === "postgres" ? "PostgreSQL (Drizzle)" : storageBackend === "local" ? "Local JSON (.data)" : "Checking…"}
+                {storageBackend === "postgres"
+                  ? "PostgreSQL (Drizzle)"
+                  : storageBackend === "local"
+                    ? "Stateless + Browser Sync"
+                    : "Checking…"}
               </span>
             </span>
             <button

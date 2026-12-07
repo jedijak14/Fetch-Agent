@@ -16,11 +16,12 @@
 export const UPLOAD_SCRIPT = `#!/usr/bin/env bash
 set -o pipefail
 W="\${WORK_DIR:-$HOME/job}"
-mkdir -p "$W" "$W/bin"
+mkdir -p "$W" "$W/bin" "$W/state"
+echo $$ > "$W/state/upload.pid"
 echo uploading > "$W/upload_status"
 
 cleanup() {
-  rm -f "$HOME/.config/rclone/rclone.conf" 2>/dev/null || true
+  rm -f "$HOME/.config/rclone/rclone.conf" "$W/secrets/gdrive-sa.json" "$W/state/upload.pid" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -119,6 +120,12 @@ case "$UPLOAD_MODE" in
         | sed -u 's/^/  /'
     fi
     [ "\${PIPESTATUS[0]}" -eq 0 ] || fail "rclone could not upload to the S3 bucket (verify endpoint, region, keys, and bucket permissions)"
+    ;;
+  gdrive)
+    install_rclone
+    GD_FLAGS=(--drive-chunk-size 64M --fast-list)
+    "$RCLONE" copy "$FILE" "$RCLONE_DEST" "\${GD_FLAGS[@]}" "\${RCLONE_FLAGS[@]}" 2>&1 | sed -u 's/^/  /'
+    [ "\${PIPESTATUS[0]}" -eq 0 ] || fail "rclone could not upload to Google Drive (check token expiration, folder permissions, or Shared Drive ID)"
     ;;
   rclone)
     install_rclone

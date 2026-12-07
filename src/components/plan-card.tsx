@@ -15,11 +15,15 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import type { BundleMode, CloudDestination, DeliveryMode, TorrentClient } from "@/lib/client-types";
+import { isGoogleDriveUrl, parseGoogleDriveFolderInput } from "@/lib/gdrive";
 import type { ActiveSelection } from "./archive-sets-card";
 import {
   CloudDestFields,
   cloudFormToDestination,
   createDefaultCloudForm,
+  readSavedGDriveToken,
+  writeSavedGDriveToken,
+  type CloudFormMode,
   type CloudFormState,
 } from "./cloud-dest-fields";
 
@@ -28,6 +32,7 @@ export type LaunchPayload = {
   client: TorrentClient;
   password: string;
   customHeaders: string;
+  gdriveToken: string;
   endlessMode: boolean;
   windowMinutes: number;
   concurrency: number;
@@ -51,6 +56,7 @@ export function PlanCard({
   defaultWindow,
   defaultConcurrency,
   defaultDeliveryMode = "sandbox",
+  defaultCloudMode = "gdrive",
   onLaunch,
   launching,
   error,
@@ -62,11 +68,14 @@ export function PlanCard({
   defaultWindow: number;
   defaultConcurrency: number;
   defaultDeliveryMode?: DeliveryMode;
+  defaultCloudMode?: CloudFormMode;
   onLaunch: (payload: LaunchPayload) => void;
   launching: boolean;
   error: string | null;
 }) {
   const isRar = selection.type === "rar";
+  const gdriveCount = selection.urls.filter((u) => isGoogleDriveUrl(u)).length;
+  const hasGDriveSource = isRar && gdriveCount > 0;
   const isHugeHint = isRar && selection.urls.length >= 12;
 
   const [endlessMode, setEndlessMode] = useState(defaultEndless);
@@ -78,10 +87,13 @@ export function PlanCard({
   const [password, setPassword] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [customHeaders, setCustomHeaders] = useState("");
+  const [gdriveToken, setGdriveToken] = useState(() => readSavedGDriveToken());
   const [volumeName, setVolumeName] = useState("");
   const [relayWatermarkMb, setRelayWatermarkMb] = useState(3072);
   const [relayExtractSingle, setRelayExtractSingle] = useState(false);
-  const [cloudForm, setCloudForm] = useState<CloudFormState>(() => createDefaultCloudForm("s3"));
+  const [cloudForm, setCloudForm] = useState<CloudFormState>(() =>
+    createDefaultCloudForm(defaultCloudMode),
+  );
 
   const rotateAt =
     windowMinutes <= 15
@@ -90,22 +102,31 @@ export function PlanCard({
         ? Math.min(windowMinutes - 5, 53)
         : windowMinutes - 10;
 
+  const relayDestSummary =
+    cloudForm.mode === "gdrive"
+      ? `Google Drive (${parseGoogleDriveFolderInput(cloudForm.gdFolder).label})`
+      : cloudForm.mode === "s3"
+        ? `S3/R2 (${cloudForm.bucket || "bucket"})`
+        : `rclone (${cloudForm.rcDest || "remote"})`;
+
   const steps: string[] = [
     `Boot E2B sandbox (${windowMinutes}m window${
       endlessMode ? `, auto-pause & resume every ${rotateAt}m → ∞ runtime` : ", single-shot"
     })`,
     isRar
-      ? `Write ${selection.urls.length}-volume manifest.tsv to disk (no ARG_MAX limit) & fetch at ${concurrency}× concurrency with byte-range resume`
+      ? hasGDriveSource
+        ? `Write ${selection.urls.length}-item manifest.tsv & fetch directly (${gdriveCount} Google Drive link${gdriveCount === 1 ? "" : "s"} with large-file confirm bypass + real filenames) at ${concurrency}× concurrency`
+        : `Write ${selection.urls.length}-volume manifest.tsv to disk (no ARG_MAX limit) & fetch at ${concurrency}× concurrency with byte-range resume`
       : `Start ${client === "aria2" ? "aria2c" : "qBittorrent (aria2 fallback)"} with resumable fastresume state`,
     deliveryMode === "relay"
-      ? `Stream completed volumes directly to ${cloudForm.mode === "s3" ? `S3/R2 (${cloudForm.bucket || "bucket"})` : `rclone (${cloudForm.rcDest || "remote"})`} whenever free disk < ${(relayWatermarkMb / 1024).toFixed(1)} GB`
+      ? `Stream completed files directly to ${relayDestSummary} whenever free disk < ${(relayWatermarkMb / 1024).toFixed(1)} GB`
       : isRar
-        ? `Validate headers & extract all archive sets with 7-Zip, freeing each .rar set immediately`
+        ? `Extract any .rar / .7z archive sets with 7-Zip (freeing volumes immediately) and preserve direct files as-is`
         : `Unpack any nested .rar archives inside the downloaded torrent`,
     deliveryMode === "relay"
       ? `Verify cloud transfer, scrub credentials & destroy sandbox automatically`
       : bundleMode === "folder"
-        ? `Keep raw extracted folder (zero extra ZIP disk) ready for S3/rclone sync`
+        ? `Keep raw extracted folder (zero extra ZIP disk) ready for Google Drive / S3 sync`
         : `Deliver single file (${bundleMode === "compressed" ? "fast ZIP -mx=1" : "instant store ZIP -mx=0"}, delete-as-added for 1× peak disk)`,
   ];
 
@@ -115,6 +136,7 @@ export function PlanCard({
       client,
       password,
       customHeaders,
+      gdriveToken,
       endlessMode,
       windowMinutes,
       concurrency,
@@ -220,7 +242,7 @@ export function PlanCard({
                   </span>
                 </div>
                 <p className="mt-0.5 text-[11px] text-zinc-400">
-                  Stream batches to S3/R2/Drive &amp; clear disk continuously. No local disk ceiling.
+                  Stream batches directly to Google Drive, S3, R2, or B2 &amp; clear disk continuously.
                 </p>
               </div>
             </button>
@@ -239,6 +261,35 @@ export function PlanCard({
             </p>
           )}
         </div>
+
+        {/* Optional private/quota-safe Google Drive source note */}
+        {hasGDriveSource && (
+          <div className="space-y-2 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+              <span className="font-medium text-emerald-300">
+                Direct Google Drive mode active ({gdriveCount} link{gdriveCount === 1 ? "" : "s"})
+              </span>
+              <span className="font-mono text-[10px] text-zinc-400">
+                Auto virus-scan bypass · gdown fallback
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-400">
+              Public links work with no token. For <strong className="text-zinc-200">private</strong> or{" "}
+              <strong className="text-zinc-200">quota-limited</strong> Drive files, paste an optional Google OAuth token below (stays strictly in memory):
+            </p>
+            <input
+              type="password"
+              value={gdriveToken}
+              onChange={(e) => {
+                setGdriveToken(e.target.value);
+                writeSavedGDriveToken(e.target.value);
+              }}
+              placeholder="Optional: ya29.a0… or rclone authorize JSON (leave blank for public links)"
+              autoComplete="off"
+              className="w-full rounded-lg border border-white/10 bg-[#09090b] px-3 py-1.5 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500/60 focus:outline-none"
+            />
+          </div>
+        )}
 
         {/* Cloud Relay Destination Form */}
         {deliveryMode === "relay" && (
